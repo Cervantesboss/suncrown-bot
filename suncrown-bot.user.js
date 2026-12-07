@@ -2,6 +2,8 @@
 // @name         Suncrown 自动挖矿Bot
 // @namespace    suncrown-bot
 // @version      5.1.0
+// @updateURL    https://raw.githubusercontent.com/Cervantesboss/suncrown-bot/main/suncrown-bot.user.js
+// @downloadURL  https://raw.githubusercontent.com/Cervantesboss/suncrown-bot/main/suncrown-bot.user.js
 // @description  烈日王城自动采集:本地推算全部资源点坐标,自动寻路(绕城门出入城),就近采集,回家自动招矿工/真升级(老家/武器/修墙)/派矿工出去全图挖矿。
 // @match        https://suncrown.tapegame.org/*
 // @run-at       document-idle

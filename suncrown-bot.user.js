@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Suncrown 自动挖矿 Bot
 // @namespace    suncrown-bot
-// @version      6.0.0
+// @version      6.1.0
 // @description  烈日王城自动采集:实时游戏状态直读(无存档滞后)+A*级城门绕行+自动招矿工/弩手/派矿工/修墙/升级+后台保活
 // @match        https://suncrown.tapegame.org/*
 // @run-at       document-start
@@ -10,6 +10,8 @@
 // @downloadURL  https://raw.githubusercontent.com/Cervantesboss/suncrown-bot/main/suncrown-bot.user.js
 // ==/UserScript==
 /*
+ * v6.1.0(用户拍板):面板加一排开关按钮(攻击/升武器/升老家/招募/派矿工/修墙,点一下切换,存本地记住);
+ * 升武器默认关(不再自动锻造);一直自动攻击默认开——走路/在家/待命都按住空格(采集本身必须攻击,不受开关影响),干活那几秒除外。
  * v6.0.0 改版说明(架构级重构,思路来自 GitHub 上 vectorisvector/suncrown-helper 的公开实现):
  * - document-start 抢先挂 Object.assign 钩子,捕获游戏内部实例(game/hud):主角真实坐标/HP/饱食、
  *   每个资源点存活、背包、部队、老家/城墙、矿工外派状态,全部实时直读,不再靠滞后约 15 秒的存档+航位推算。
@@ -28,7 +30,7 @@
  */
 (function () {
   'use strict';
-  const VER = '6.0.0';
+  const VER = '6.1.0';
 
   // ---------- 1. document-start:捕获游戏内部实例(必须赶在游戏初始化前) ----------
   const REFS = (window.__SCB_REFS__ = window.__SCB_REFS__ || { game: null, hud: null });
@@ -111,8 +113,11 @@
     stats: { startInv: null, kills: 0 },
     moKnown: null, fullBarracksKey: null, panel: null, logEl: null, statEl: null,
     startedAt: 0, tickTimer: null, uiTimer: null, lastUiMs: 0,
+    cfg: { attack: true, forge: false, build: true, hire: true, miners: true, repair: true },
     keepAlive: { lastNativeFrame: 0, heartbeatMs: 0, audioOn: false, worker: null }
   };
+  try { const savedCfg = JSON.parse(localStorage.getItem('scb_cfg') || 'null'); if (savedCfg) Object.assign(bot.cfg, savedCfg); } catch (e) {}
+  function saveCfg() { try { localStorage.setItem('scb_cfg', JSON.stringify(bot.cfg)); } catch (e) {} renderCfgButtons(); }
   window.__scBot = { version: VER, stop: () => stop(), bot };
 
   const sleep = (ms) => new Promise(r => setTimeout(r, ms));
@@ -502,8 +507,8 @@
   async function upgradeShelterWeapon() {
     const g = REFS.game;
     const st = bot.state; if (!st) return;
-    // 老家:连升(冲级优先,方法/按键后读实时等级验证)
-    for (let i = 0; i < 3; i++) {
+    // 老家:连升(冲级优先,方法/按键后读实时等级验证);面板开关关了就跳过
+    if (bot.cfg.build) for (let i = 0; i < 3; i++) {
       const cur = bot.state; if (!cur) break;
       const lvB = cur.shelter.lv, wB = cur.hero.w;
       if (!(bot.live && g && econ(() => g.build()))) tapKey('b');
@@ -512,8 +517,8 @@
       if (bot.state && bot.state.shelter.lv > lvB) log('✅ 老家升级→' + bot.state.shelter.lv + ' 级');
       else break;
     }
-    // 武器
-    {
+    // 武器(v6.1:默认关,用户拍板不自动升级武器;面板打开开关才锻造)
+    if (bot.cfg.forge) {
       const cur = bot.state; if (!cur) return;
       const wB = cur.hero.w;
       if (!(bot.live && g && econ(() => g.forge()))) tapKey('f');
@@ -527,13 +532,13 @@
     bot.busy = true;
     try {
       releaseAll();
-      await repairWall();
-      await hireUnits();
-      await sendMiners();
+      if (bot.cfg.repair) await repairWall();
+      if (bot.cfg.hire) await hireUnits();
+      if (bot.cfg.miners) await sendMiners();
       const key = 'b' + (bot.state ? bot.state.barracks : 0) + 's' + (bot.state ? bot.state.shelter.lv : 0);
-      if (bot.fullBarracksKey === key && workers() < 20) await upgradeBarracks();
+      if (bot.cfg.hire && bot.fullBarracksKey === key && workers() < 20) await upgradeBarracks();
       await upgradeShelterWeapon();
-      await repairWall();
+      if (bot.cfg.repair) await repairWall();
       log('家务干完一趟');
     } catch (e) { log('家务出错:' + e.message); }
     bot.busy = false;
@@ -597,7 +602,7 @@
     // 复活/出生落在家里:idle 且在营地→切 home 干活
     if (bot.mode === 'idle' && Math.hypot(bot.pos.x, bot.pos.z) < CAMP_R) { bot.mode = 'home'; bot.modeT = 0; }
     // 矿工外派常驻监视:人在营地就时刻盯着,没派立刻补(实时状态,不会误拨)
-    if (!bot.busy && st.shelter.lv >= 6 && Math.hypot(bot.pos.x, bot.pos.z) < CAMP_R && workers() > 0) {
+    if (!bot.busy && bot.cfg.miners && st.shelter.lv >= 6 && Math.hypot(bot.pos.x, bot.pos.z) < CAMP_R && workers() > 0) {
       const out = minersOutLive();
       if (out === false || (out === null && minersOutDOM() === false)) sendMiners();
       else if (out === true) bot.moKnown = true;
@@ -609,7 +614,7 @@
       const isFinal = leg === bot.target || leg.kind === 'final';
       const t = bot.target;
       const stopDist = !isFinal ? 1.7 : (t.kind === 'home' ? 2.4 : t.r + 1.15);
-      const d = steerTo(leg.x, leg.z, stopDist, false); // 走路不按空格(治空挥+位置飘)
+      const d = steerTo(leg.x, leg.z, stopDist, bot.cfg.attack && !bot.busy); // v6.1:一直自动攻击(面板可关);实时定位下不怕飘
       wantMove = bot.keys.has('w') || bot.keys.has('a') || bot.keys.has('s') || bot.keys.has('d');
       if (isFinal && d <= stopDist) {
         releaseAll();
@@ -644,20 +649,20 @@
       if (needHome) { releaseAll(); bot.target = null; bot.mode = 'idle'; goHome('绕圈中断,先回家'); return; }
       const p = bot.route[0];
       if (!p || bot.modeT > 6) { releaseAll(); bot.target = null; bot.mode = 'idle'; bot.modeT = 0; decide(); return; }
-      const d = steerTo(p.x, p.z, 0.9, false);
+      const d = steerTo(p.x, p.z, 0.9, bot.cfg.attack && !bot.busy);
       wantMove = true;
       if (d <= 0.9) bot.route.shift();
     } else if (bot.mode === 'home') {
       if (!bot.homeStay) { bot.homeStay = true; homeChores(); }
-      if (st.phase === 'night') { setKeys(new Set([' '])); wantAttack = true; } // 夜里在家按住空格反击入侵者
+      if (st.phase === 'night' || (bot.cfg.attack && !bot.busy)) { setKeys(new Set([' '])); wantAttack = true; } // 夜里反击入侵者;白天按开关一直攻击
       else releaseAll();
       if (!bot.busy) {
-        if (st.phase === 'night' && st.shelter && st.shelter.lv > 0 && st.shelter.hp < (st.shelter.max || 1e9) * 0.4 && performance.now() - bot.lastEmerRepair > 20000) { bot.lastEmerRepair = performance.now(); repairWall(); }
+        if (bot.cfg.repair && st.phase === 'night' && st.shelter && st.shelter.lv > 0 && st.shelter.hp < (st.shelter.max || 1e9) * 0.4 && performance.now() - bot.lastEmerRepair > 20000) { bot.lastEmerRepair = performance.now(); repairWall(); }
         const canGo = st.phase === 'day' && st.left > 25 && st.hero.hp > 45;
         if (canGo) { bot.mode = 'idle'; bot.modeT = 0; decide(); }
       }
     } else { // idle
-      releaseAll();
+      if (bot.cfg.attack && !bot.busy) { setKeys(new Set([' '])); wantAttack = true; } else releaseAll();
       decide();
     }
     antiDesync(wantMove, wantAttack);
@@ -673,10 +678,11 @@
     p.style.cssText = 'position:fixed;left:10px;bottom:10px;z-index:99999;width:308px;background:rgba(12,14,20,.92);color:#e8e6df;border:1px solid #b8860b;border-radius:10px;font:12px/1.5 system-ui,sans-serif;padding:8px 10px;box-shadow:0 4px 18px rgba(0,0,0,.5)';
     p.innerHTML =
       '<div id="scb-head" style="display:flex;justify-content:space-between;align-items:center;cursor:move;user-select:none">' +
-      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.0</b>' +
+      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.1</b>' +
       '<span id="scb-fold" style="cursor:pointer;padding:0 6px;color:#ffd75e">—</span></div>' +
       '<div id="scb-body">' +
       '<button id="scb-btn" style="width:100%;margin:6px 0;padding:6px;background:#b8860b;color:#111;border:0;border-radius:6px;font-weight:700;cursor:pointer">▶ 开始自动挖矿</button>' +
+      '<div id="scb-cfg" style="display:flex;flex-wrap:wrap;gap:4px;margin:2px 0 4px"></div>' +
       '<div id="scb-stat" style="white-space:pre-wrap"></div>' +
       '<div id="scb-log" style="margin-top:6px;max-height:150px;overflow-y:auto;color:#9fd49f;font-size:11px"></div>' +
       '</div>';
@@ -709,7 +715,21 @@
       p.style.bottom = 'auto';
     });
     head.addEventListener('pointerup', () => { drag = null; });
-    log('v6.0 就绪:进游戏自动开启(点过停止的除外)。');
+    renderCfgButtons();
+    log('v6.1 就绪:进游戏自动开启(点过停止的除外)。');
+  }
+  const CFG_DEFS = [['attack', '⚔攻击'], ['forge', '🔨升武器'], ['build', '🏠升老家'], ['hire', '👥招募'], ['miners', '⛏派矿工'], ['repair', '🧱修墙']];
+  function renderCfgButtons() {
+    const box = document.getElementById('scb-cfg'); if (!box) return;
+    box.innerHTML = '';
+    for (const [k, label] of CFG_DEFS) {
+      const b = document.createElement('button');
+      const on = !!bot.cfg[k];
+      b.textContent = label + (on ? '·开' : '·关');
+      b.style.cssText = 'flex:1 1 30%;padding:3px 0;font-size:11px;border-radius:5px;cursor:pointer;border:1px solid ' + (on ? '#b8860b' : '#555') + ';background:' + (on ? 'rgba(184,134,11,.25)' : 'rgba(255,255,255,.06)') + ';color:' + (on ? '#ffd75e' : '#999');
+      b.addEventListener('click', () => { bot.cfg[k] = !bot.cfg[k]; saveCfg(); log('开关:' + label + ' → ' + (bot.cfg[k] ? '开' : '关')); });
+      box.appendChild(b);
+    }
   }
   function renderPanel() {
     if (!bot.statEl || !bot.state) return;
@@ -747,7 +767,7 @@
         bot.startedAt = Date.now();
         try { localStorage.setItem('scb_auto', '1'); } catch (e) {}
         if (elBtn) elBtn.textContent = '⏹ 停止';
-        log('Bot v6.0 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
+        log('Bot v6.1 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
         bot.tickTimer = setInterval(tick, 100);
         decide();
       }

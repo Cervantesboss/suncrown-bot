@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Suncrown 自动挖矿Bot
 // @namespace    suncrown-bot
-// @version      5.5.0
+// @version      5.6.0
 // @updateURL    https://raw.githubusercontent.com/Cervantesboss/suncrown-bot/main/suncrown-bot.user.js
 // @downloadURL  https://raw.githubusercontent.com/Cervantesboss/suncrown-bot/main/suncrown-bot.user.js
 // @description  烈日王城自动采集:进页面自启,本地推算全部资源点坐标,自动寻路(绕城门出入城),钻石优先采集,回家自动招矿工/战士/真升级(老家/武器/修墙)/升军营/派矿工出去全图挖矿并监视补派。
@@ -18,6 +18,13 @@
   - 选点改成"就近优先"(钻石有加分但不舍近求远):主角站哪儿,矿工就采哪儿一片。
   - 回家后自动干活:招采矿工(补到20个)、升级武器、升级老家、修墙(面板点了确认才算,失败只记日志)。
   注意:游戏标签页必须在前台(rAF 驱动),切后台会停摆。
+
+  v5.6 改了什么(用户 14:28 拍板:后台也要能跑):
+  - 后台保活三件套:①伪装页面一直可见(骗过游戏自己的切后台暂停);
+    ②接管 requestAnimationFrame:前台用原生帧驱动,切后台原生帧被 Chrome 冻住后,
+    改用 Web Worker 心跳(约 100ms)顶上继续驱动游戏和 Bot 的主循环;
+    ③微声音频(25Hz 极低音量,人耳基本听不见)让 Chrome 不把页面判为"静默后台"深度节流。
+  - 面板新增一行"后台保活 心跳Xms 音频开/关",后台跑得好不好直接看心跳间隔。
 
   v5.5 改了什么(用户 13:53 拍板):
   - 家务只在 home 状态执行:派矿工/买战士/修墙/升级武器/升级基地(老家)全部收进 homeChores,
@@ -79,7 +86,7 @@
 */
 (function () {
   'use strict';
-  const VER = '5.5.0';
+  const VER = '5.6.0';
   const OLD = window.__scBot;
   if (OLD && OLD.ver === VER) { OLD.show(); return; }
   if (OLD) { // 热更新:停掉旧版、摘掉旧面板,新版接管
@@ -167,9 +174,52 @@
     on: false, busy: false, est: { x: 0, z: 2 }, nodes: [], state: null,
     target: null, route: [], mode: 'idle', modeT: 0, lastTick: 0, lastPoll: 0,
     logLines: [], blacklist: new Map(), stuck: new Map(),
-    lastSrvPos: null, goSince: 0, homeDoneAt: 0, lastMinerTry: 0, lastKPress: 0, moKnown: null, hireCapKey: null, barrUpKey: null, soldCapKey: null, starting: false, homeStay: false, lastEmerRepair: 0,
+    lastSrvPos: null, goSince: 0, homeDoneAt: 0, lastMinerTry: 0, lastKPress: 0, moKnown: null, hireCapKey: null, barrUpKey: null, soldCapKey: null, starting: false, homeStay: false, lastEmerRepair: 0, hbGap: 0, audioOn: false,
     stats: { startInv: null, lastInv: null },
   };
+
+  /* ============ 后台保活(v5.6):标签不在前台也能跑 ============
+     Chrome 对隐藏标签会停掉 requestAnimationFrame 并深度节流定时器,游戏和 Bot 一起冻住。
+     ① 伪装可见:骗过游戏自身的切后台暂停逻辑。
+     ② 接管 rAF:前台由原生帧泵驱动队列;原生帧停了(>500ms),Worker 心跳顶上驱动。
+     ③ 微声音频:让页面不被判为静默后台,避免 1 分钟级深度节流。 */
+  try { Object.defineProperty(document, 'hidden', { configurable: true, get: () => false }); } catch (e) {}
+  try { Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' }); } catch (e) {}
+  document.addEventListener('visibilitychange', e => { e.stopImmediatePropagation(); }, true);
+  const rafQ = new Map(); let rafSeq = 0; let lastFrameAt = performance.now();
+  const origRAF = window.requestAnimationFrame.bind(window);
+  function flushRaf(ts) {
+    if (!rafQ.size) return;
+    const cbs = [...rafQ.values()]; rafQ.clear();
+    for (const cb of cbs) { try { cb(ts); } catch (e) {} }
+  }
+  window.requestAnimationFrame = function (cb) { const id = ++rafSeq; rafQ.set(id, cb); return id; };
+  window.cancelAnimationFrame = function (id) { rafQ.delete(id); };
+  (function pump(ts) { lastFrameAt = performance.now(); flushRaf(ts); origRAF(pump); })(performance.now());
+  let lastHbAt = 0;
+  try {
+    const hb = new Worker(URL.createObjectURL(new Blob(['setInterval(function(){postMessage(1)},100)'], { type: 'text/javascript' })));
+    hb.onmessage = () => {
+      const now = performance.now();
+      if (lastHbAt) bot.hbGap = now - lastHbAt;
+      lastHbAt = now;
+      if (now - lastFrameAt > 500) flushRaf(now); // 原生帧被冻住,心跳顶上
+    };
+  } catch (e) {}
+  setInterval(() => { if (performance.now() - lastFrameAt > 700) flushRaf(performance.now()); }, 250); // Worker 不可用时的兜底
+  let audioCtx = null;
+  function startKeepAliveAudio() {
+    try {
+      if (audioCtx) { if (audioCtx.resume) audioCtx.resume(); return; }
+      const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return;
+      audioCtx = new AC();
+      const osc = audioCtx.createOscillator(), g = audioCtx.createGain();
+      osc.type = 'sine'; osc.frequency.value = 25; g.gain.value = 0.015; // 25Hz 极低音量,笔记本喇叭基本放不出来
+      osc.connect(g); g.connect(audioCtx.destination); osc.start();
+      bot.audioOn = true;
+    } catch (e) {}
+  }
+  document.addEventListener('pointerdown', startKeepAliveAudio);
 
   async function fetchState() {
     const res = await fetch('/api/state', { credentials: 'same-origin', cache: 'no-store' });
@@ -570,12 +620,12 @@
   const ui = document.createElement('div');
   ui.id = 'scb-panel';
   ui.style.cssText = 'position:fixed;left:10px;bottom:10px;z-index:99999;width:235px;background:rgba(18,12,6,.92);color:#f0d9a8;border:1px solid #8a6a30;border-radius:10px;padding:10px;font:12px/1.5 sans-serif;box-shadow:0 4px 18px rgba(0,0,0,.5)';
-  ui.innerHTML = '<div id="scb-head" style="font-weight:bold;font-size:13px;cursor:move;user-select:none">⛏ Suncrown 自动挖矿 v5.5 <span id="scb-fold" style="float:right;cursor:pointer;padding:0 6px">—</span></div>'
+  ui.innerHTML = '<div id="scb-head" style="font-weight:bold;font-size:13px;cursor:move;user-select:none">⛏ Suncrown 自动挖矿 v5.6 <span id="scb-fold" style="float:right;cursor:pointer;padding:0 6px">—</span></div>'
     + '<div id="scb-body">'
     + '<div id="scb-status" style="margin:6px 0;white-space:pre-line">未启动</div>'
     + '<button id="scb-btn" style="width:100%;padding:6px;background:#c8871a;color:#fff;border:0;border-radius:6px;cursor:pointer;font-size:13px">▶ 开始自动挖矿</button>'
     + '<div id="scb-log" style="margin-top:6px;max-height:150px;overflow:hidden;color:#cbb27a;white-space:pre-line;font-size:11px"></div>'
-    + '<div style="margin-top:4px;color:#8a7a55">面板可拖动/折叠;标签页保持前台;点停止后下次进页面不自启</div>'
+    + '<div style="margin-top:4px;color:#8a7a55">面板可拖动/折叠;后台保活已开(切走也能跑);点停止后下次进页面不自启</div>'
     + '</div>';
   document.body.appendChild(ui);
   const elStatus = ui.querySelector('#scb-status'), elLog = ui.querySelector('#scb-log'), elBtn = ui.querySelector('#scb-btn');
@@ -606,6 +656,7 @@
       + '\n💎钻石 ' + (inv.gem || 0) + ' (+' + gain('gem') + ')  金 ' + (inv.gold || 0) + ' (+' + gain('gold') + ')'
       + '\n木 ' + (inv.wood || 0) + ' 石 ' + (inv.stone || 0) + '  矿工 ' + workers + '/20 战士 ' + soldiers + '/4'
       + '\n外派:' + (minersOutDOM() === true || (minersOutDOM() === null && bot.moKnown === true) ? '✅开' : minersOutDOM() === false || bot.moKnown === false ? '关' : '未知') + (st.shelter.lv < 6 ? '(老家需6级)' : '') + '  老家 ' + st.shelter.lv + '级 墙 ' + st.shelter.hp + '/' + wallMax(st)
+      + '\n后台保活 心跳' + (bot.hbGap ? Math.round(bot.hbGap) + 'ms' : '-') + ' 音频' + (bot.audioOn ? '开' : '关')
       + (bot.target ? '\n目标:' + (KIND_CN[bot.target.kind] || '') + ' 模式:' + bot.mode + (bot.route.length > 1 ? ' 经城门' : '') : '');
   }
   async function start() {
@@ -615,7 +666,8 @@
     await poll();
     if (!bot.state) { bot.starting = false; log('还没进游戏/未登录,读不到状态'); return; }
     bot.on = true; bot.starting = false; bot.lastTick = performance.now(); bot.lastPoll = 0; bot.homeDoneAt = 0;
-    elBtn.textContent = '⏹ 停止'; log('Bot v5.5 启动,资源点 ' + bot.nodes.length + ' 个已推算');
+    startKeepAliveAudio();
+    elBtn.textContent = '⏹ 停止'; log('Bot v5.6 启动,资源点 ' + bot.nodes.length + ' 个已推算');
     try { localStorage.setItem('scb_auto', '1'); } catch (e) {} // 记住开着:页面刷新后自动续跑
     requestAnimationFrame(loop);
     // 启动时人就在家里:先把活干了(招人/升级/派矿工)再出去采
@@ -625,7 +677,7 @@
   function stop() { bot.on = false; releaseAll(); elBtn.textContent = '▶ 开始自动挖矿'; log('Bot 已停'); try { localStorage.setItem('scb_auto', '0'); } catch (e) {} }
   elBtn.onclick = () => (bot.on ? stop() : start());
   window.__scBot = { start, stop, show: () => { ui.style.display = ''; }, bot, genNodes, ver: VER };
-  log('v5.5 就绪:进游戏自动开启(点过停止的除外)。');
+  log('v5.6 就绪:进游戏自动开启(点过停止的除外)。');
   // 进页面自动开启(v5.4):除非用户手动点过停止(scb_auto=0),进游戏后自动开始;
   // 刷新/崩溃/换版本同样自动续跑。
   try {

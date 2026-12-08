@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         Suncrown 自动挖矿Bot
 // @namespace    suncrown-bot
-// @version      5.3.0
+// @version      5.4.0
 // @updateURL    https://raw.githubusercontent.com/Cervantesboss/suncrown-bot/main/suncrown-bot.user.js
 // @downloadURL  https://raw.githubusercontent.com/Cervantesboss/suncrown-bot/main/suncrown-bot.user.js
-// @description  烈日王城自动采集:本地推算全部资源点坐标,自动寻路(绕城门出入城),就近采集,回家自动招矿工/真升级(老家/武器/修墙)/派矿工出去全图挖矿。
+// @description  烈日王城自动采集:进页面自启,本地推算全部资源点坐标,自动寻路(绕城门出入城),钻石优先采集,回家自动招矿工/战士/真升级(老家/武器/修墙)/升军营/派矿工出去全图挖矿并监视补派。
 // @match        https://suncrown.tapegame.org/*
 // @run-at       document-idle
 // @grant        none
@@ -18,6 +18,14 @@
   - 选点改成"就近优先"(钻石有加分但不舍近求远):主角站哪儿,矿工就采哪儿一片。
   - 回家后自动干活:招采矿工(补到20个)、升级武器、升级老家、修墙(面板点了确认才算,失败只记日志)。
   注意:游戏标签页必须在前台(rAF 驱动),切后台会停摆。
+
+  v5.4 改了什么(用户 13:48 拍板):
+  - 进页面自动开启:不再要求上次点过开始;除非手动点过停止(scb_auto=0),每次进游戏页都自启。
+  - 面板挪到左下角(原来右上角挡游戏界面),标题栏可拖动、可折叠。
+  - 自动买战士:目标 4 个(攻略配比 20 矿工/4 兵),矿工优先、金币留底 30;点完读存档验人数。
+  - 自动寻钻石强化:42 米内有活钻石矿直奔最近的,远处时钻石加分 8→16。
+  - 外派监视补派加密:在营地每轮巡检都看界面状态,防拨冷却 90 秒→45 秒,掉了尽快补上。
+  - 自动升级老家/武器、自动修墙、自动招矿工、自动升军营沿用 v5.3(回家干活一趟全做)。
 
   v5.3 修了什么(05:53-05:58 通宵检查复盘):
   - 【城门卡死送命】Night 29 实测:主角在城北想回家,旧寻路第一航点直指城门内点,
@@ -65,7 +73,7 @@
 */
 (function () {
   'use strict';
-  const VER = '5.3.0';
+  const VER = '5.4.0';
   const OLD = window.__scBot;
   if (OLD && OLD.ver === VER) { OLD.show(); return; }
   if (OLD) { // 热更新:停掉旧版、摘掉旧面板,新版接管
@@ -145,7 +153,7 @@
 
   /* ============ 3. Bot 主体 ============ */
   const SPEED = 8.64, SPEED_FUDGE = 0.94, POLL = 4000;
-  const BONUS = { gem: 8, gold: 4, chest: 4, crate: 2, rock: 0, tree: 0, palm: 0 };
+  const BONUS = { gem: 16, gold: 4, chest: 4, crate: 2, rock: 0, tree: 0, palm: 0 };
   const KIND_CN = { gem: '钻石矿', gold: '金矿', chest: '宝箱', crate: '木箱', rock: '石头', tree: '树', palm: '椰树', home: '家', gate: '城门' };
   const GATE_IN = { x: 0, z: 7.5, kind: 'gate' }, GATE_OUT = { x: 0, z: 13.5, kind: 'gate' };
 
@@ -153,7 +161,7 @@
     on: false, busy: false, est: { x: 0, z: 2 }, nodes: [], state: null,
     target: null, route: [], mode: 'idle', modeT: 0, lastTick: 0, lastPoll: 0,
     logLines: [], blacklist: new Map(), stuck: new Map(),
-    lastSrvPos: null, goSince: 0, homeDoneAt: 0, lastMinerTry: 0, lastKPress: 0, moKnown: null, hireCapKey: null, barrUpKey: null, starting: false,
+    lastSrvPos: null, goSince: 0, homeDoneAt: 0, lastMinerTry: 0, lastKPress: 0, moKnown: null, hireCapKey: null, barrUpKey: null, soldCapKey: null, starting: false,
     stats: { startInv: null, lastInv: null },
   };
 
@@ -201,6 +209,13 @@
   }
   function pickTarget(st) {
     const alive = aliveNodes(st);
+    // v5.4 自动寻钻石:42 米内有活着的钻石矿,直奔最近的那个(矿工跟随主角,整片一起采)
+    const gems = alive.filter(n => n.kind === 'gem');
+    if (gems.length && st.hero.food >= 15) {
+      let g = null, gd = 1e9;
+      for (const n of gems) { const d = distTo(bot.est.x, bot.est.z, n); if (d < gd) { gd = d; g = n; } }
+      if (g && gd <= 42) return g;
+    }
     let pool = alive;
     if (st.hero.food < 15) { const p = alive.filter(n => n.kind === 'palm'); if (p.length) pool = p; }
     let best = null, bestScore = 1e9;
@@ -324,6 +339,39 @@
     if (now !== null && now <= workers) { bot.hireCapKey = capKey; log('点了招募但人数没涨,判定军营满员(' + squad.length + ')'); }
     else log('招了 ' + (now !== null ? now - workers : hired) + ' 个采矿工(现有 ' + (now !== null ? now : workers + hired) + ')');
   }
+  // 自动买战士(v5.4):目标 4 个(攻略配比 20 矿工/4 兵)。战士在存档里是非 worker 单位,按这个计数;
+  // 面板里找士兵行点招募,点完读存档验人数,没涨判定满员/金不够就停手(军营或老家升级后再试)。
+  async function hireSoldiers() {
+    const st = bot.state; if (!st) return;
+    const squad = Array.isArray(st.squad) ? st.squad : [];
+    const soldiers = squad.filter(u => u && u.t !== 'worker').length;
+    if (soldiers >= 4) return;
+    const capKey = (st.barracks || 0) + '/' + st.shelter.lv + '/' + squad.length;
+    if (bot.soldCapKey === capKey) return;
+    const gold = (st.inv && st.inv.gold) || 0;
+    if (gold < 30) { log('战士 ' + soldiers + '/4,金币 ' + gold + ' 不多,先紧着矿工和升级'); return; }
+    tapKey('Escape'); await sleep(300);
+    tapKey('h'); await sleep(1000); // 打开军营/队伍面板
+    let clicked = 0;
+    for (let i = 0; i < 4 - soldiers; i++) {
+      const btns = visibleBtns();
+      const btn = btns.find(b => {
+        const row = (b.closest('div') || b).textContent || '';
+        return /士兵|战士|Soldier|Militia/i.test(row) && /招|雇|\+|Hire|Recruit/i.test(b.textContent || '');
+      });
+      if (!btn) break;
+      btn.click(); clicked++; await sleep(550);
+    }
+    tapKey('Escape'); await sleep(300);
+    if (!clicked) { bot.soldCapKey = capKey; log('军营面板没找到战士招募按钮'); return; }
+    const st2 = await fetchState().catch(() => null);
+    if (st2) {
+      bot.state = st2;
+      const now = Array.isArray(st2.squad) ? st2.squad.filter(u => u && u.t !== 'worker').length : null;
+      if (now !== null && now <= soldiers) { bot.soldCapKey = capKey; log('点了招战士但人数没涨(多半军营满员或金不够),战士 ' + soldiers + '/4'); }
+      else if (now !== null) log('✅ 招了 ' + (now - soldiers) + ' 个战士(现有 ' + now + '/4)');
+    }
+  }
   // 军营满员后自动升军营(v5.3):不升军营,矿工永远卡在容积上限(Lv3=12)。
   // 在军营面板里找升级按钮点一次,读存档验 st.barracks 涨没涨;每个"满员状态"只试一次,不死磕。
   async function upgradeBarracks() {
@@ -365,7 +413,7 @@
     return null;
   }
   // 派矿工出去:游戏键 K(开关!),条件=主角在营地内 + 老家>=6级 + 有矿工。
-  // K 是 toggle:只在界面显示未外派时才按,按完盯界面确认,按过 90 秒内不再按(防反复拨动)。
+  // K 是 toggle:只在界面显示未外派时才按,按完盯界面确认,按过 45 秒内不再按(防反复拨动)。
   async function sendMiners() {
     const st = bot.state; if (!st) return;
     const squad = Array.isArray(st.squad) ? st.squad : [];
@@ -376,7 +424,7 @@
     if (!workers) { log('没有矿工可派,先招矿工'); return; }
     if (st.shelter.lv < 6) { log('老家 ' + st.shelter.lv + ' 级 <6 级,矿工还不能外派,先升级老家'); return; }
     if (!inCamp) return; // 不在家就不提这事,回家再派
-    if (Date.now() - bot.lastKPress < 90000) return; // 刚按过,等界面/游戏稳定,绝不连拨
+    if (Date.now() - bot.lastKPress < 45000) return; // 刚按过,等界面/游戏稳定,绝不连拨(v5.4:90→45秒,补派更快)
     bot.lastKPress = Date.now();
     tapKey('Escape'); await sleep(300);
     tapKey('k');
@@ -385,7 +433,7 @@
       if (minersOutDOM() === true) { bot.moKnown = true; log('✅ 已派 ' + workers + ' 个矿工出去全图挖矿(界面确认)'); return; }
     }
     bot.moKnown = false;
-    log('按K后界面仍显示未外派,90秒后再试');
+    log('按K后界面仍显示未外派,45秒后再试');
   }
   function wallMax(st) { // 存档可能不带 max,按游戏公式 gi(lv).hp 推算
     return st.shelter.max || Math.round(160 + 140 * Math.pow(Math.max(0, st.shelter.lv - 1), 1.3));
@@ -417,6 +465,7 @@
       log('到家干活:招矿工/抢修城墙/升级老家/武器/派矿工…');
       await hireMiners();
       if (bot.hireCapKey) await upgradeBarracks(); // 满员就试着升军营,突破容积上限
+      await hireSoldiers();
       await repairBurst();
       // 老家升级最优先(冲6级解锁外派):<6级按两次B,之后每次回家按一次
       const lv = bot.state ? bot.state.shelter.lv : 0;
@@ -440,7 +489,7 @@
       bot.lastPoll = now;
       poll().then(() => {
         if (bot.mode !== 'gather') decide();
-        // 外派巡检:以界面按钮为准,没开且人在营地、条件够 -> sendMiners(内部有90秒防拨冷却)
+        // 外派巡检(监视补派):以界面按钮为准,没开且人在营地、条件够 -> sendMiners(内部有45秒防拨冷却)
         const st = bot.state;
         if (st && !bot.busy && minersOutDOM() === false
           && Math.hypot(st.hero.x, st.hero.z) < 8.3 && st.shelter.lv >= 6
@@ -510,14 +559,26 @@
   /* ============ 6. 面板 UI ============ */
   const ui = document.createElement('div');
   ui.id = 'scb-panel';
-  ui.style.cssText = 'position:fixed;top:10px;right:10px;z-index:99999;width:235px;background:rgba(18,12,6,.92);color:#f0d9a8;border:1px solid #8a6a30;border-radius:10px;padding:10px;font:12px/1.5 sans-serif;box-shadow:0 4px 18px rgba(0,0,0,.5)';
-  ui.innerHTML = '<div style="font-weight:bold;font-size:13px">⛏ Suncrown 自动挖矿 v5.3</div>'
+  ui.style.cssText = 'position:fixed;left:10px;bottom:10px;z-index:99999;width:235px;background:rgba(18,12,6,.92);color:#f0d9a8;border:1px solid #8a6a30;border-radius:10px;padding:10px;font:12px/1.5 sans-serif;box-shadow:0 4px 18px rgba(0,0,0,.5)';
+  ui.innerHTML = '<div id="scb-head" style="font-weight:bold;font-size:13px;cursor:move;user-select:none">⛏ Suncrown 自动挖矿 v5.4 <span id="scb-fold" style="float:right;cursor:pointer;padding:0 6px">—</span></div>'
+    + '<div id="scb-body">'
     + '<div id="scb-status" style="margin:6px 0;white-space:pre-line">未启动</div>'
     + '<button id="scb-btn" style="width:100%;padding:6px;background:#c8871a;color:#fff;border:0;border-radius:6px;cursor:pointer;font-size:13px">▶ 开始自动挖矿</button>'
     + '<div id="scb-log" style="margin-top:6px;max-height:150px;overflow:hidden;color:#cbb27a;white-space:pre-line;font-size:11px"></div>'
-    + '<div style="margin-top:4px;color:#8a7a55">标签页保持前台;停止:点按钮或刷新</div>';
+    + '<div style="margin-top:4px;color:#8a7a55">面板可拖动/折叠;标签页保持前台;点停止后下次进页面不自启</div>'
+    + '</div>';
   document.body.appendChild(ui);
   const elStatus = ui.querySelector('#scb-status'), elLog = ui.querySelector('#scb-log'), elBtn = ui.querySelector('#scb-btn');
+  // 折叠 + 拖动(v5.4:面板别挡游戏界面,用户可自己挪位置)
+  const elBody = ui.querySelector('#scb-body'), elFold = ui.querySelector('#scb-fold'), elHead = ui.querySelector('#scb-head');
+  elFold.onclick = () => { const hidden = elBody.style.display === 'none'; elBody.style.display = hidden ? '' : 'none'; elFold.textContent = hidden ? '—' : '+'; };
+  elHead.addEventListener('mousedown', e => {
+    if (e.target === elFold) return;
+    const r = ui.getBoundingClientRect(), ox = e.clientX - r.left, oy = e.clientY - r.top;
+    function mv(ev) { ui.style.left = Math.max(0, Math.min(innerWidth - 60, ev.clientX - ox)) + 'px'; ui.style.top = Math.max(0, Math.min(innerHeight - 30, ev.clientY - oy)) + 'px'; ui.style.bottom = 'auto'; ui.style.right = 'auto'; }
+    function up() { document.removeEventListener('mousemove', mv); document.removeEventListener('mouseup', up); }
+    document.addEventListener('mousemove', mv); document.addEventListener('mouseup', up);
+  });
   function log(s) {
     bot.logLines.unshift(new Date().toLocaleTimeString('zh-CN', { hour12: false }) + ' ' + s);
     bot.logLines = bot.logLines.slice(0, 6);
@@ -528,11 +589,12 @@
     const inv = bot.stats.lastInv || st.inv, s0 = bot.stats.startInv || st.inv;
     const gain = k => (inv[k] || 0) - (s0[k] || 0);
     const workers = Array.isArray(st.squad) ? st.squad.filter(u => u && u.t === 'worker').length : '?';
+    const soldiers = Array.isArray(st.squad) ? st.squad.filter(u => u && u.t !== 'worker').length : '?';
     elStatus.textContent =
       (st.phase === 'day' ? '☀ 白天' : '🌙 夜晚') + ' 第' + st.day + '天 ' + Math.round(st.clock) + 's'
       + '\n位置推算 (' + bot.est.x.toFixed(0) + ',' + bot.est.z.toFixed(0) + ') HP ' + st.hero.hp + ' 饱食 ' + st.hero.food
       + '\n💎钻石 ' + (inv.gem || 0) + ' (+' + gain('gem') + ')  金 ' + (inv.gold || 0) + ' (+' + gain('gold') + ')'
-      + '\n木 ' + (inv.wood || 0) + ' 石 ' + (inv.stone || 0) + '  矿工 ' + workers + '/20'
+      + '\n木 ' + (inv.wood || 0) + ' 石 ' + (inv.stone || 0) + '  矿工 ' + workers + '/20 战士 ' + soldiers + '/4'
       + '\n外派:' + (minersOutDOM() === true || (minersOutDOM() === null && bot.moKnown === true) ? '✅开' : minersOutDOM() === false || bot.moKnown === false ? '关' : '未知') + (st.shelter.lv < 6 ? '(老家需6级)' : '') + '  老家 ' + st.shelter.lv + '级 墙 ' + st.shelter.hp + '/' + wallMax(st)
       + (bot.target ? '\n目标:' + (KIND_CN[bot.target.kind] || '') + ' 模式:' + bot.mode + (bot.route.length > 1 ? ' 经城门' : '') : '');
   }
@@ -543,26 +605,27 @@
     await poll();
     if (!bot.state) { bot.starting = false; log('还没进游戏/未登录,读不到状态'); return; }
     bot.on = true; bot.starting = false; bot.lastTick = performance.now(); bot.lastPoll = 0; bot.homeDoneAt = 0;
-    elBtn.textContent = '⏹ 停止'; log('Bot v5.3 启动,资源点 ' + bot.nodes.length + ' 个已推算');
+    elBtn.textContent = '⏹ 停止'; log('Bot v5.4 启动,资源点 ' + bot.nodes.length + ' 个已推算');
     try { localStorage.setItem('scb_auto', '1'); } catch (e) {} // 记住开着:页面刷新后自动续跑
     requestAnimationFrame(loop);
     // 启动时人就在家里:先把活干了(招人/升级/派矿工)再出去采
     if (Math.hypot(bot.state.hero.x, bot.state.hero.z) < 8.3) { bot.mode = 'home'; homeChores(); }
     else decide();
   }
-  function stop() { bot.on = false; releaseAll(); elBtn.textContent = '▶ 开始自动挖矿'; log('Bot 已停'); try { localStorage.removeItem('scb_auto'); } catch (e) {} }
+  function stop() { bot.on = false; releaseAll(); elBtn.textContent = '▶ 开始自动挖矿'; log('Bot 已停'); try { localStorage.setItem('scb_auto', '0'); } catch (e) {} }
   elBtn.onclick = () => (bot.on ? stop() : start());
   window.__scBot = { start, stop, show: () => { ui.style.display = ''; }, bot, genNodes, ver: VER };
-  log('v5.3 就绪:先进游戏画面,再点开始。');
-  // 自启续跑:上次停之前是开着的(刷新/崩溃/换版本),进游戏后自动重新开始
+  log('v5.4 就绪:进游戏自动开启(点过停止的除外)。');
+  // 进页面自动开启(v5.4):除非用户手动点过停止(scb_auto=0),进游戏后自动开始;
+  // 刷新/崩溃/换版本同样自动续跑。
   try {
-    if (localStorage.getItem('scb_auto') === '1') {
+    if (localStorage.getItem('scb_auto') !== '0') {
       let tries = 0;
       const iv = setInterval(async () => {
         tries++;
-        if (bot.on || tries > 8) { clearInterval(iv); return; }
+        if (bot.on || tries > 15) { clearInterval(iv); return; }
         await start();
-        if (bot.on) { log('♻️ 页面刷新后自动续跑'); clearInterval(iv); }
+        if (bot.on) { log('♻️ 进页面自动开启'); clearInterval(iv); }
       }, 4000);
     }
   } catch (e) {}

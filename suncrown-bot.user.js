@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Suncrown 自动挖矿Bot
 // @namespace    suncrown-bot
-// @version      5.2.0
+// @version      5.3.0
 // @updateURL    https://raw.githubusercontent.com/Cervantesboss/suncrown-bot/main/suncrown-bot.user.js
 // @downloadURL  https://raw.githubusercontent.com/Cervantesboss/suncrown-bot/main/suncrown-bot.user.js
 // @description  烈日王城自动采集:本地推算全部资源点坐标,自动寻路(绕城门出入城),就近采集,回家自动招矿工/真升级(老家/武器/修墙)/派矿工出去全图挖矿。
@@ -18,6 +18,17 @@
   - 选点改成"就近优先"(钻石有加分但不舍近求远):主角站哪儿,矿工就采哪儿一片。
   - 回家后自动干活:招采矿工(补到20个)、升级武器、升级老家、修墙(面板点了确认才算,失败只记日志)。
   注意:游戏标签页必须在前台(rAF 驱动),切后台会停摆。
+
+  v5.3 修了什么(05:53-05:58 通宵检查复盘):
+  - 【城门卡死送命】Night 29 实测:主角在城北想回家,旧寻路第一航点直指城门内点,
+    直线撞北墙贴墙滑,卡死检测重规划出的还是同一条路线,连卡 3 次错过回家、夜里死在野外。
+    改:从城外回城先沿墙外弧线(半径 12.5、每步 0.55 弧度)绕到城门正南方,再直穿城门;
+    出城方向不变(营内直达内门点再穿门)。
+  - 【军营满员死局】军营 Lv3 容积 12 满员后只会等"老家升级"重试,永远突破不了。
+    改:满员时自动找军营面板的升级按钮升军营(点完读存档验等级,没涨就是资源/老家等级不够),
+    升成功清满员标记,下次回家接着招矿工向 20 个冲。
+  - 【双启动】自启续跑与手点开始可能撞车(启动日志出现两次):start 加 starting 防重入锁。
+  - 外派显示"未知"保留不改:页面刷新后游戏本身会关外派,硬记上次状态会骗人,回营确认才准。
 
   v5.2 修了什么(03:44-03:49 v5.1 首轮实测复盘;本地暂存,等用户醒后发布):
   - 外派显示:离营后界面按钮不渲染导致面板显示"关?"——改用上次在营地时界面确认的值。
@@ -54,7 +65,7 @@
 */
 (function () {
   'use strict';
-  const VER = '5.2.0';
+  const VER = '5.3.0';
   const OLD = window.__scBot;
   if (OLD && OLD.ver === VER) { OLD.show(); return; }
   if (OLD) { // 热更新:停掉旧版、摘掉旧面板,新版接管
@@ -142,7 +153,7 @@
     on: false, busy: false, est: { x: 0, z: 2 }, nodes: [], state: null,
     target: null, route: [], mode: 'idle', modeT: 0, lastTick: 0, lastPoll: 0,
     logLines: [], blacklist: new Map(), stuck: new Map(),
-    lastSrvPos: null, goSince: 0, homeDoneAt: 0, lastMinerTry: 0, lastKPress: 0, moKnown: null, hireCapKey: null,
+    lastSrvPos: null, goSince: 0, homeDoneAt: 0, lastMinerTry: 0, lastKPress: 0, moKnown: null, hireCapKey: null, barrUpKey: null, starting: false,
     stats: { startInv: null, lastInv: null },
   };
 
@@ -156,16 +167,27 @@
   const distTo = (x, z, t) => Math.hypot(t.x - x, t.z - z);
 
   // 寻路:跨墙必须走城门。生成航点队列,最后一个是目标本身。
+  // v5.3:从城外回城不能直指城门内点——主角在北边时直线会撞墙贴着滑,卡死重规划还是同一条线。
+  // 改成先沿墙外弧线(半径 12.5,弦中点半径约 12 仍在墙外)绕到城门正南方,再直穿城门。
   function planRoute(target) {
     const pts = [];
     const st = bot.state;
     if (wallsUp(st)) {
       const heroR = Math.hypot(bot.est.x, bot.est.z), tgtR = Math.hypot(target.x, target.z);
       const heroIn = heroR < WALL_R, tgtIn = tgtR < WALL_R;
-      if (heroIn !== tgtIn) {
+      if (heroIn && !tgtIn) { // 出城:营内直达内门点,再穿门出去
         if (distTo(bot.est.x, bot.est.z, GATE_IN) > 2) pts.push({ ...GATE_IN });
         pts.push({ ...GATE_OUT });
-        if (tgtIn) pts.push({ ...GATE_IN });
+      } else if (!heroIn && tgtIn) { // 回城:沿墙外弧线绕到正南方,再穿门
+        let a = Math.atan2(bot.est.x, bot.est.z); // 与游戏城门判定同一角度口径(0=正南+z)
+        const R = 12.5;
+        let guard = 0;
+        while (Math.abs(a) > 0.55 && guard++ < 12) {
+          a -= Math.sign(a) * 0.55;
+          pts.push({ x: Math.sin(a) * R, z: Math.cos(a) * R, kind: 'gate' });
+        }
+        pts.push({ ...GATE_OUT });
+        pts.push({ ...GATE_IN });
       }
     }
     pts.push(target);
@@ -302,6 +324,34 @@
     if (now !== null && now <= workers) { bot.hireCapKey = capKey; log('点了招募但人数没涨,判定军营满员(' + squad.length + ')'); }
     else log('招了 ' + (now !== null ? now - workers : hired) + ' 个采矿工(现有 ' + (now !== null ? now : workers + hired) + ')');
   }
+  // 军营满员后自动升军营(v5.3):不升军营,矿工永远卡在容积上限(Lv3=12)。
+  // 在军营面板里找升级按钮点一次,读存档验 st.barracks 涨没涨;每个"满员状态"只试一次,不死磕。
+  async function upgradeBarracks() {
+    const st = bot.state; if (!st) return;
+    const capKey = (st.barracks || 0) + '/' + st.shelter.lv;
+    if (bot.barrUpKey === capKey) return;
+    bot.barrUpKey = capKey;
+    const before = st.barracks || 0;
+    tapKey('Escape'); await sleep(300);
+    tapKey('h'); await sleep(1000); // 打开军营/队伍面板
+    const btns = visibleBtns();
+    const btn = btns.find(b => /升级军营|军营升级|Upgrade Barracks/i.test(b.textContent || ''))
+      || btns.find(b => {
+        const row = (b.closest('div') || b).textContent || '';
+        const t = b.textContent || '';
+        return /军营|Barracks/i.test(row) && /升级|Upgrade/i.test(t) && !/招|雇|Hire|Recruit/i.test(t);
+      });
+    if (!btn) { log('军营满员,但面板里没找到军营升级按钮'); tapKey('Escape'); await sleep(300); return; }
+    btn.click(); await sleep(1200);
+    tapKey('Escape'); await sleep(300);
+    const st2 = await fetchState().catch(() => null);
+    if (st2) {
+      bot.state = st2;
+      const after = st2.barracks || 0;
+      if (after > before) { bot.hireCapKey = null; log('✅ 军营升级 ' + before + '→' + after + ' 级,下次回家接着招矿工'); }
+      else log('军营升级未生效(多半资源不够或老家等级不够),现 ' + after + ' 级');
+    } else log('军营升级已点,读不到存档验证');
+  }
   // 外派状态以游戏界面按钮文字为准(存档 mo 字段实测不可靠):
   // 按钮显示 "N out gathering"=已外派;"N miners at home"=未外派。返回 true/false/null(没找到按钮)
   function minersOutDOM() {
@@ -366,6 +416,7 @@
     try {
       log('到家干活:招矿工/抢修城墙/升级老家/武器/派矿工…');
       await hireMiners();
+      if (bot.hireCapKey) await upgradeBarracks(); // 满员就试着升军营,突破容积上限
       await repairBurst();
       // 老家升级最优先(冲6级解锁外派):<6级按两次B,之后每次回家按一次
       const lv = bot.state ? bot.state.shelter.lv : 0;
@@ -460,7 +511,7 @@
   const ui = document.createElement('div');
   ui.id = 'scb-panel';
   ui.style.cssText = 'position:fixed;top:10px;right:10px;z-index:99999;width:235px;background:rgba(18,12,6,.92);color:#f0d9a8;border:1px solid #8a6a30;border-radius:10px;padding:10px;font:12px/1.5 sans-serif;box-shadow:0 4px 18px rgba(0,0,0,.5)';
-  ui.innerHTML = '<div style="font-weight:bold;font-size:13px">⛏ Suncrown 自动挖矿 v5.2</div>'
+  ui.innerHTML = '<div style="font-weight:bold;font-size:13px">⛏ Suncrown 自动挖矿 v5.3</div>'
     + '<div id="scb-status" style="margin:6px 0;white-space:pre-line">未启动</div>'
     + '<button id="scb-btn" style="width:100%;padding:6px;background:#c8871a;color:#fff;border:0;border-radius:6px;cursor:pointer;font-size:13px">▶ 开始自动挖矿</button>'
     + '<div id="scb-log" style="margin-top:6px;max-height:150px;overflow:hidden;color:#cbb27a;white-space:pre-line;font-size:11px"></div>'
@@ -486,12 +537,13 @@
       + (bot.target ? '\n目标:' + (KIND_CN[bot.target.kind] || '') + ' 模式:' + bot.mode + (bot.route.length > 1 ? ' 经城门' : '') : '');
   }
   async function start() {
-    if (bot.on) return;
+    if (bot.on || bot.starting) return; // 防重入:自启续跑和手点开始撞车会双启动(日志出现两次)
+    bot.starting = true;
     tapKey('Escape');
     await poll();
-    if (!bot.state) { log('还没进游戏/未登录,读不到状态'); return; }
-    bot.on = true; bot.lastTick = performance.now(); bot.lastPoll = 0; bot.homeDoneAt = 0;
-    elBtn.textContent = '⏹ 停止'; log('Bot v5.2 启动,资源点 ' + bot.nodes.length + ' 个已推算');
+    if (!bot.state) { bot.starting = false; log('还没进游戏/未登录,读不到状态'); return; }
+    bot.on = true; bot.starting = false; bot.lastTick = performance.now(); bot.lastPoll = 0; bot.homeDoneAt = 0;
+    elBtn.textContent = '⏹ 停止'; log('Bot v5.3 启动,资源点 ' + bot.nodes.length + ' 个已推算');
     try { localStorage.setItem('scb_auto', '1'); } catch (e) {} // 记住开着:页面刷新后自动续跑
     requestAnimationFrame(loop);
     // 启动时人就在家里:先把活干了(招人/升级/派矿工)再出去采
@@ -501,7 +553,7 @@
   function stop() { bot.on = false; releaseAll(); elBtn.textContent = '▶ 开始自动挖矿'; log('Bot 已停'); try { localStorage.removeItem('scb_auto'); } catch (e) {} }
   elBtn.onclick = () => (bot.on ? stop() : start());
   window.__scBot = { start, stop, show: () => { ui.style.display = ''; }, bot, genNodes, ver: VER };
-  log('v5.2 就绪:先进游戏画面,再点开始。');
+  log('v5.3 就绪:先进游戏画面,再点开始。');
   // 自启续跑:上次停之前是开着的(刷新/崩溃/换版本),进游戏后自动重新开始
   try {
     if (localStorage.getItem('scb_auto') === '1') {

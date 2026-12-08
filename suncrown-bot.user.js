@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Suncrown 自动挖矿Bot
 // @namespace    suncrown-bot
-// @version      5.6.0
+// @version      5.7.0
 // @updateURL    https://raw.githubusercontent.com/Cervantesboss/suncrown-bot/main/suncrown-bot.user.js
 // @downloadURL  https://raw.githubusercontent.com/Cervantesboss/suncrown-bot/main/suncrown-bot.user.js
 // @description  烈日王城自动采集:进页面自启,本地推算全部资源点坐标,自动寻路(绕城门出入城),钻石优先采集,回家自动招矿工/战士/真升级(老家/武器/修墙)/升军营/派矿工出去全图挖矿并监视补派。
@@ -18,6 +18,11 @@
   - 选点改成"就近优先"(钻石有加分但不舍近求远):主角站哪儿,矿工就采哪儿一片。
   - 回家后自动干活:招采矿工(补到20个)、升级武器、升级老家、修墙(面板点了确认才算,失败只记日志)。
   注意:游戏标签页必须在前台(rAF 驱动),切后台会停摆。
+
+  v5.7 改了什么(用户 14:43 拍板:矿工必须一直保持采集状态):
+  - 外派常驻监视:人在营地就每帧盯界面按钮,显示没派就立刻补派,不再只靠到家干活那一趟顺带;
+    到家那趟若因存档坐标滞后误判"不在营地"跳过了派工,监视会马上兜住。
+  - 派工改用推算位置+存档位置双判营地;补派冷却 45 秒→20 秒;派工加防重入,不会叠着按。
 
   v5.6 改了什么(用户 14:28 拍板:后台也要能跑):
   - 后台保活三件套:①伪装页面一直可见(骗过游戏自己的切后台暂停);
@@ -86,7 +91,7 @@
 */
 (function () {
   'use strict';
-  const VER = '5.6.0';
+  const VER = '5.7.0';
   const OLD = window.__scBot;
   if (OLD && OLD.ver === VER) { OLD.show(); return; }
   if (OLD) { // 热更新:停掉旧版、摘掉旧面板,新版接管
@@ -174,7 +179,7 @@
     on: false, busy: false, est: { x: 0, z: 2 }, nodes: [], state: null,
     target: null, route: [], mode: 'idle', modeT: 0, lastTick: 0, lastPoll: 0,
     logLines: [], blacklist: new Map(), stuck: new Map(),
-    lastSrvPos: null, goSince: 0, homeDoneAt: 0, lastMinerTry: 0, lastKPress: 0, moKnown: null, hireCapKey: null, barrUpKey: null, soldCapKey: null, starting: false, homeStay: false, lastEmerRepair: 0, hbGap: 0, audioOn: false,
+    lastSrvPos: null, goSince: 0, homeDoneAt: 0, lastMinerTry: 0, lastKPress: 0, moKnown: null, hireCapKey: null, barrUpKey: null, soldCapKey: null, starting: false, homeStay: false, lastEmerRepair: 0, hbGap: 0, audioOn: false, sendingMiners: false,
     stats: { startInv: null, lastInv: null },
   };
 
@@ -470,27 +475,32 @@
     return null;
   }
   // 派矿工出去:游戏键 K(开关!),条件=主角在营地内 + 老家>=6级 + 有矿工。
-  // K 是 toggle:只在界面显示未外派时才按,按完盯界面确认,按过 45 秒内不再按(防反复拨动)。
+  // K 是 toggle:只在界面显示未外派时才按,按完盯界面确认,按过 20 秒内不再按(防反复拨动)。
   async function sendMiners() {
+    if (bot.sendingMiners) return; // 防重入:监视每帧都可能喊,不能叠着按
     const st = bot.state; if (!st) return;
     const squad = Array.isArray(st.squad) ? st.squad : [];
     const workers = squad.filter(u => u && u.t === 'worker').length;
-    const inCamp = Math.hypot(st.hero.x, st.hero.z) < 8.3;
+    // 营地判定双保险:存档坐标有约 15 秒滞后,刚到家时会误判不在家而跳过派工(v5.7 修)
+    const inCamp = Math.hypot(st.hero.x, st.hero.z) < 8.3 || Math.hypot(bot.est.x, bot.est.z) < 8.3;
     const dom = minersOutDOM();
     if (dom === true) { bot.moKnown = true; return; }
     if (!workers) { log('没有矿工可派,先招矿工'); return; }
     if (st.shelter.lv < 6) { log('老家 ' + st.shelter.lv + ' 级 <6 级,矿工还不能外派,先升级老家'); return; }
     if (!inCamp) return; // 不在家就不提这事,回家再派
-    if (Date.now() - bot.lastKPress < 45000) return; // 刚按过,等界面/游戏稳定,绝不连拨(v5.4:90→45秒,补派更快)
+    if (Date.now() - bot.lastKPress < 20000) return; // 刚按过,等界面/游戏稳定,绝不连拨(v5.7:45→20秒)
+    bot.sendingMiners = true;
     bot.lastKPress = Date.now();
-    tapKey('Escape'); await sleep(300);
-    tapKey('k');
-    for (let i = 0; i < 6; i++) { // 盯界面最多 6 秒确认真的开了
-      await sleep(1000);
-      if (minersOutDOM() === true) { bot.moKnown = true; log('✅ 已派 ' + workers + ' 个矿工出去全图挖矿(界面确认)'); return; }
-    }
-    bot.moKnown = false;
-    log('按K后界面仍显示未外派,45秒后再试');
+    try {
+      tapKey('Escape'); await sleep(300);
+      tapKey('k');
+      for (let i = 0; i < 6; i++) { // 盯界面最多 6 秒确认真的开了
+        await sleep(1000);
+        if (minersOutDOM() === true) { bot.moKnown = true; log('✅ 已派 ' + workers + ' 个矿工出去全图挖矿(界面确认)'); return; }
+      }
+      bot.moKnown = false;
+      log('按K后界面仍显示未外派,20秒后再试');
+    } finally { bot.sendingMiners = false; }
   }
   function wallMax(st) { // 存档可能不带 max,按游戏公式 gi(lv).hp 推算
     return st.shelter.max || Math.round(160 + 140 * Math.pow(Math.max(0, st.shelter.lv - 1), 1.3));
@@ -554,6 +564,10 @@
     const st = bot.state; if (!st) { releaseAll(); return; }
     // 复活/出生直接落在家里:立刻切 home 状态,把家务连续干完
     if (bot.mode === 'idle' && Math.hypot(st.hero.x, st.hero.z) < 8.3) { bot.mode = 'home'; bot.modeT = 0; homeChores(); }
+    // 矿工外派常驻监视(v5.7):人在营地就时刻盯着,界面显示没派就立刻补派,保持一直采集
+    if (!bot.busy && st.shelter.lv >= 6 && Math.hypot(bot.est.x, bot.est.z) < 8.3
+      && Array.isArray(st.squad) && st.squad.some(u => u && u.t === 'worker')
+      && minersOutDOM() === false) sendMiners();
 
     if (bot.mode === 'go') {
       const leg = currentLeg(); if (!leg) { bot.mode = 'idle'; return; }
@@ -603,9 +617,8 @@
       // v5.5:在家不分昼夜全程按住空格(攻击/施法),不站着发呆
       setKeys(new Set([' ']));
       if (!bot.busy) {
-        // 家务补漏(只在 home 状态):外派掉了立刻补派;夜里墙血<40% 紧急抢修
-        if (minersOutDOM() === false && st.shelter.lv >= 6 && Array.isArray(st.squad) && st.squad.some(u => u && u.t === 'worker')) sendMiners();
-        else if (st.phase === 'night' && st.shelter && st.shelter.lv > 0 && st.shelter.hp < wallMax(st) * 0.4 && performance.now() - bot.lastEmerRepair > 20000) { bot.lastEmerRepair = performance.now(); repairBurst(); }
+        // 家务补漏(只在 home 状态):夜里墙血<40% 紧急抢修(外派补派由上面的常驻监视统一管)
+        if (st.phase === 'night' && st.shelter && st.shelter.lv > 0 && st.shelter.hp < wallMax(st) * 0.4 && performance.now() - bot.lastEmerRepair > 20000) { bot.lastEmerRepair = performance.now(); repairBurst(); }
       }
       // 白天放行:天亮+白天还剩>25秒+血量够就出去采。
       // v5 修复:旧版要求"干完活20秒内",错过窗口就永久窝家(实测主角一整天没出门)。
@@ -620,7 +633,7 @@
   const ui = document.createElement('div');
   ui.id = 'scb-panel';
   ui.style.cssText = 'position:fixed;left:10px;bottom:10px;z-index:99999;width:235px;background:rgba(18,12,6,.92);color:#f0d9a8;border:1px solid #8a6a30;border-radius:10px;padding:10px;font:12px/1.5 sans-serif;box-shadow:0 4px 18px rgba(0,0,0,.5)';
-  ui.innerHTML = '<div id="scb-head" style="font-weight:bold;font-size:13px;cursor:move;user-select:none">⛏ Suncrown 自动挖矿 v5.6 <span id="scb-fold" style="float:right;cursor:pointer;padding:0 6px">—</span></div>'
+  ui.innerHTML = '<div id="scb-head" style="font-weight:bold;font-size:13px;cursor:move;user-select:none">⛏ Suncrown 自动挖矿 v5.7 <span id="scb-fold" style="float:right;cursor:pointer;padding:0 6px">—</span></div>'
     + '<div id="scb-body">'
     + '<div id="scb-status" style="margin:6px 0;white-space:pre-line">未启动</div>'
     + '<button id="scb-btn" style="width:100%;padding:6px;background:#c8871a;color:#fff;border:0;border-radius:6px;cursor:pointer;font-size:13px">▶ 开始自动挖矿</button>'
@@ -667,7 +680,7 @@
     if (!bot.state) { bot.starting = false; log('还没进游戏/未登录,读不到状态'); return; }
     bot.on = true; bot.starting = false; bot.lastTick = performance.now(); bot.lastPoll = 0; bot.homeDoneAt = 0;
     startKeepAliveAudio();
-    elBtn.textContent = '⏹ 停止'; log('Bot v5.6 启动,资源点 ' + bot.nodes.length + ' 个已推算');
+    elBtn.textContent = '⏹ 停止'; log('Bot v5.7 启动,资源点 ' + bot.nodes.length + ' 个已推算');
     try { localStorage.setItem('scb_auto', '1'); } catch (e) {} // 记住开着:页面刷新后自动续跑
     requestAnimationFrame(loop);
     // 启动时人就在家里:先把活干了(招人/升级/派矿工)再出去采
@@ -677,7 +690,7 @@
   function stop() { bot.on = false; releaseAll(); elBtn.textContent = '▶ 开始自动挖矿'; log('Bot 已停'); try { localStorage.setItem('scb_auto', '0'); } catch (e) {} }
   elBtn.onclick = () => (bot.on ? stop() : start());
   window.__scBot = { start, stop, show: () => { ui.style.display = ''; }, bot, genNodes, ver: VER };
-  log('v5.6 就绪:进游戏自动开启(点过停止的除外)。');
+  log('v5.7 就绪:进游戏自动开启(点过停止的除外)。');
   // 进页面自动开启(v5.4):除非用户手动点过停止(scb_auto=0),进游戏后自动开始;
   // 刷新/崩溃/换版本同样自动续跑。
   try {

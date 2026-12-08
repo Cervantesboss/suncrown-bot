@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Suncrown 自动挖矿 Bot
 // @namespace    suncrown-bot
-// @version      6.1.0
+// @version      6.1.1
 // @description  烈日王城自动采集:实时游戏状态直读(无存档滞后)+A*级城门绕行+自动招矿工/弩手/派矿工/修墙/升级+后台保活
 // @match        https://suncrown.tapegame.org/*
 // @run-at       document-start
@@ -10,6 +10,8 @@
 // @downloadURL  https://raw.githubusercontent.com/Cervantesboss/suncrown-bot/main/suncrown-bot.user.js
 // ==/UserScript==
 /*
+ * v6.1.1:修攻击假死脉冲的写法——旧写法把空格松开后隔一帧(100ms)才重按,游戏采样不到"按住",等于没攻击;
+ * 改成同帧松开+立刻重按(状态保持按住,300ms 最多一次),移动键假死同理。用户实测"攻击开了依然不攻击"就是这个坑。
  * v6.1.0(用户拍板):面板加一排开关按钮(攻击/升武器/升老家/招募/派矿工/修墙,点一下切换,存本地记住);
  * 升武器默认关(不再自动锻造);一直自动攻击默认开——走路/在家/待命都按住空格(采集本身必须攻击,不受开关影响),干活那几秒除外。
  * v6.0.0 改版说明(架构级重构,思路来自 GitHub 上 vectorisvector/suncrown-helper 的公开实现):
@@ -30,7 +32,7 @@
  */
 (function () {
   'use strict';
-  const VER = '6.1.0';
+  const VER = '6.1.1';
 
   // ---------- 1. document-start:捕获游戏内部实例(必须赶在游戏初始化前) ----------
   const REFS = (window.__SCB_REFS__ = window.__SCB_REFS__ || { game: null, hud: null });
@@ -109,7 +111,7 @@
     target: null, route: [], keys: new Set(),
     blacklist: new Map(), lastPoll: 0, lastSaveSnap: 0, lastTickMs: 0,
     lastKPress: 0, sendingMiners: false, busy: false, homeStay: false,
-    lastEmerRepair: 0, moveDesyncSince: 0, atkDesyncCheck: 0,
+    lastEmerRepair: 0, moveDesyncSince: 0, atkDesyncCheck: 0, lastAtkPulse: 0,
     stats: { startInv: null, kills: 0 },
     moKnown: null, fullBarracksKey: null, panel: null, logEl: null, statEl: null,
     startedAt: 0, tickTimer: null, uiTimer: null, lastUiMs: 0,
@@ -563,17 +565,19 @@
     if (!bot.live) return;
     const g = REFS.game; if (!g || !g.hero) return;
     const now = Date.now();
-    // 移动假死:Bot 以为按着 WASD,游戏里主角却没在动(按键集被弹窗/失焦清掉)→松开,下一帧重按
+    // 移动假死:Bot 以为按着 WASD,游戏里主角却没在动(按键集被弹窗/失焦清掉)→同帧松开+立刻重按成脉冲,按住状态不断
     if (wantMove && !g.down && !g.arena && g.hero.moving === false) {
       if (!bot.moveDesyncSince) bot.moveDesyncSince = now;
       else if (now - bot.moveDesyncSince >= 250) {
         bot.moveDesyncSince = now;
-        for (const k of ['w', 'a', 's', 'd']) if (bot.keys.has(k)) { bot.keys.delete(k); emitKey('keyup', k); }
+        for (const k of ['w', 'a', 's', 'd']) if (bot.keys.has(k)) { emitKey('keyup', k); emitKey('keydown', k); }
       }
     } else bot.moveDesyncSince = 0;
-    // 攻击假死:按着空格但攻击冷却早已就绪却不出刀→松一次空格,下一帧重新按下成脉冲
-    if (wantAttack && typeof g.hero.atkT === 'number' && g.hero.atkT < -0.25 && bot.keys.has(' ')) {
-      bot.keys.delete(' '); emitKey('keyup', ' ');
+    // 攻击假死:按着空格但攻击冷却早已就绪却不出刀→同帧松开+立刻重按(v6.1 旧写法隔一帧才重按,游戏采样不到按住=没攻击,v6.1.1 修)
+    if (wantAttack && typeof g.hero.atkT === 'number' && g.hero.atkT < -0.25 && bot.keys.has(' ') && now - (bot.lastAtkPulse || 0) >= 300) {
+      bot.lastAtkPulse = now;
+      emitKey('keyup', ' ');
+      emitKey('keydown', ' ');
     }
   }
   function tick() {
@@ -678,7 +682,7 @@
     p.style.cssText = 'position:fixed;left:10px;bottom:10px;z-index:99999;width:308px;background:rgba(12,14,20,.92);color:#e8e6df;border:1px solid #b8860b;border-radius:10px;font:12px/1.5 system-ui,sans-serif;padding:8px 10px;box-shadow:0 4px 18px rgba(0,0,0,.5)';
     p.innerHTML =
       '<div id="scb-head" style="display:flex;justify-content:space-between;align-items:center;cursor:move;user-select:none">' +
-      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.1</b>' +
+      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.1.1</b>' +
       '<span id="scb-fold" style="cursor:pointer;padding:0 6px;color:#ffd75e">—</span></div>' +
       '<div id="scb-body">' +
       '<button id="scb-btn" style="width:100%;margin:6px 0;padding:6px;background:#b8860b;color:#111;border:0;border-radius:6px;font-weight:700;cursor:pointer">▶ 开始自动挖矿</button>' +
@@ -716,7 +720,7 @@
     });
     head.addEventListener('pointerup', () => { drag = null; });
     renderCfgButtons();
-    log('v6.1 就绪:进游戏自动开启(点过停止的除外)。');
+    log('v6.1.1 就绪:进游戏自动开启(点过停止的除外)。');
   }
   const CFG_DEFS = [['attack', '⚔攻击'], ['forge', '🔨升武器'], ['build', '🏠升老家'], ['hire', '👥招募'], ['miners', '⛏派矿工'], ['repair', '🧱修墙']];
   function renderCfgButtons() {
@@ -767,7 +771,7 @@
         bot.startedAt = Date.now();
         try { localStorage.setItem('scb_auto', '1'); } catch (e) {}
         if (elBtn) elBtn.textContent = '⏹ 停止';
-        log('Bot v6.1 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
+        log('Bot v6.1.1 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
         bot.tickTimer = setInterval(tick, 100);
         decide();
       }

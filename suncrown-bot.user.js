@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Suncrown 自动挖矿 Bot
 // @namespace    suncrown-bot
-// @version      6.9.0
+// @version      6.9.1
 // @description  烈日王城自动采集:实时游戏状态直读(无存档滞后)+A*级城门绕行+自动招矿工/弩手/派矿工/修墙/升级+后台保活
 // @match        https://suncrown.tapegame.org/*
 // @run-at       document-start
@@ -10,6 +10,7 @@
 // @downloadURL  https://raw.githubusercontent.com/Cervantesboss/suncrown-bot/main/suncrown-bot.user.js
 // ==/UserScript==
 /*
+ * v6.9.1:切图改口径(用户 2026-12-10 口径):只在已解锁的最高两章之间对切(当前老家 36 级=城池/雪原,解锁新章后自动上移)。
  * v6.9.0:卖钻改版(用户 2026-12-09 23:38 口径):在架保持 3 单(原 2 单);加改价机制——巡检时已满 3 单,
  * 把自己最高价的那单下架(POST /market/cancel,与游戏下架按钮同一接口),按当前全服最低价重新挂 100 颗;
  * 自己最高价已不高于全服最低价时不动。下架授权只限此机制内自己的 USDT 钻石单。
@@ -72,7 +73,7 @@
  */
 (function () {
   'use strict';
-  const VER = '6.9.0';
+  const VER = '6.9.1';
 
   // ---------- 1. document-start:捕获游戏内部实例(必须赶在游戏初始化前) ----------
   const REFS = (window.__SCB_REFS__ = window.__SCB_REFS__ || { game: null, hud: null, world: null, market: null });
@@ -808,7 +809,7 @@
     cand.sort((a, b) => (a.hp - b.hp) || (a.lv - b.lv)); // v6.5:1-10 级全打,先挑血少的清场最快
     await tryEnterBoss(cand[0], rec);
   }
-  // ---------- 10.6 切图循环(v6.7:切图刷新全图钻石矿,主角两张图对切着扫) ----------
+  // ---------- 10.6 切图循环(v6.7:切图刷新全图钻石矿;v6.9.1 起只在已解锁的最高两章之间对切) ----------
   bot.cycleRt = { lastTry: 0, badCh: new Map(), lastBadLog: 0 };
   function cycleStep() {
     const g = REFS.game, st = bot.state, rt = bot.cycleRt;
@@ -822,9 +823,11 @@
     const UNLOCK = [0, 6, 13, 21, 36, 42, 50];
     const NAMES = ['沙漠', '草地', '戈壁', '城池', '雪原', '盐湖', '火山'];
     const lv = st.shelter.lv, now = Date.now();
-    const cands = UNLOCK.map((u, i) => i).filter(i => lv >= UNLOCK[i] && i !== g.ch && !(rt.badCh.get(i) > now));
+    const unlocked = UNLOCK.map((u, i) => i).filter(i => lv >= UNLOCK[i]);
+    const top2 = unlocked.slice(-2); // 只在已解锁的最高两章之间对切(用户 2026-12-10 口径);老家升级解锁新章后自动上移
+    const cands = top2.filter(i => i !== g.ch && !(rt.badCh.get(i) > now));
     if (!cands.length) return;
-    const target = Math.max.apply(null, cands); // 往最高的图切;在最高图时自然落到次高图,形成对切
+    const target = Math.max.apply(null, cands); // 往两章里更高的那张切,形成对切
     rt.lastTry = now;
     const fromCh = g.ch, hud = REFS.hud;
     let ok = false;
@@ -1136,7 +1139,7 @@
     p.style.cssText = 'position:fixed;left:10px;bottom:10px;z-index:99999;width:308px;background:rgba(12,14,20,.92);color:#e8e6df;border:1px solid #b8860b;border-radius:10px;font:12px/1.5 system-ui,sans-serif;padding:8px 10px;box-shadow:0 4px 18px rgba(0,0,0,.5)';
     p.innerHTML =
       '<div id="scb-head" style="display:flex;justify-content:space-between;align-items:center;cursor:move;user-select:none">' +
-      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.9</b>' +
+      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.9.1</b>' +
       '<span id="scb-fold" style="cursor:pointer;padding:0 6px;color:#ffd75e">—</span></div>' +
       '<div id="scb-body">' +
       '<button id="scb-btn" style="width:100%;margin:6px 0;padding:6px;background:#b8860b;color:#111;border:0;border-radius:6px;font-weight:700;cursor:pointer">▶ 开始自动挖矿</button>' +
@@ -1174,7 +1177,7 @@
     });
     head.addEventListener('pointerup', () => { drag = null; });
     renderCfgButtons();
-    log('v6.9 就绪:进游戏自动开启(点过停止的除外)。');
+    log('v6.9.1 就绪:进游戏自动开启(点过停止的除外)。');
   }
   const CFG_DEFS = [['attack', '⚔攻击'], ['boss', '👹大怪'], ['cycle', '🗺️切图'], ['sell', '💰卖钻'], ['forge', '🔨升武器'], ['build', '🏠升老家'], ['hire', '👥招募'], ['miners', '⛏派矿工'], ['repair', '🧱修墙']];
   function renderCfgButtons() {
@@ -1236,7 +1239,7 @@
         bot.startedAt = Date.now();
         try { localStorage.setItem('scb_auto', '1'); } catch (e) {}
         if (elBtn) elBtn.textContent = '⏹ 停止';
-        log('Bot v6.9 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
+        log('Bot v6.9.1 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
         bot.tickTimer = setInterval(tick, 100);
         decide();
       }

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Suncrown 自动挖矿 Bot
 // @namespace    suncrown-bot
-// @version      6.8.3
+// @version      6.8.4
 // @description  烈日王城自动采集:实时游戏状态直读(无存档滞后)+A*级城门绕行+自动招矿工/弩手/派矿工/修墙/升级+后台保活
 // @match        https://suncrown.tapegame.org/*
 // @run-at       document-start
@@ -10,13 +10,14 @@
 // @downloadURL  https://raw.githubusercontent.com/Cervantesboss/suncrown-bot/main/suncrown-bot.user.js
 // ==/UserScript==
 /*
+ * v6.8.4:修正 v6.8.3 的漏改——6.8.3 只改了日志文案,定价代码仍取第二低(pool[1]);本版代码真正改按最低价(pool[0],与最低价同价)。
  * v6.8.3:卖钻定价改口径(用户 2026-12-09 23:22 拍板):直接按全服当前最低单价挂,不再取第二低。
  * v6.8.2:卖钻通道就绪重试——实测启动瞬间市场/大地图实例都还没构造完(游戏 init 在 Bot 启动后才建完),
  * 通道不可用时不占 10 分钟名额,改 60 秒后重试,实例一就绪就自动接上;查挂单失败等真错误仍按 10 分钟节奏。
  * v6.8.1:卖钻通道兜底——实测市场模块要打开过市场面板才构造,没打开时改借大地图的 net 直连(全游戏共用一个网络层,
  * 接口/参数与市场面板完全一致),flush 用游戏存档保存代替、bound 用 g.gemBound;市场模块在时仍优先用模块自己的通道。
  * v6.8.0:自动卖钻(用户 2026-12-09 明确授权,参数照用户口径):每 10 分钟巡检市场——只卖可交易钻、100 颗一单、
- * USDT 计价、单价取全服在售 USDT 钻石单的第二低单价(排除自己的单)、在架不足 2 单才补齐到 2 单。走游戏市场模块
+ * USDT 计价、单价取全服在售 USDT 钻石单的最低单价(v6.8.4 起,用户口径:与最低价同价;排除自己的单)、在架不足 2 单才补齐到 2 单。走游戏市场模块
  * 自己的 net/flush/onChanged(与手动挂单同一条路);只挂单,不买、不下架、不领钱、不提现。面板加「💰卖钻」开关(默认开)。
  * v6.7.2:招募宝石附加费守卫——源码+实测坐实:招兵除了金币还按招募等级另收宝石(floor(recruitLv/5),当前 6 颗/人,
  * 先扣绑定)。绑定钻够抵就照常招;不够就跳过不招,免得附加费吃掉可交易钻(观察实证:战士 5→7 时绑定钻两次各 -6)。
@@ -68,7 +69,7 @@
  */
 (function () {
   'use strict';
-  const VER = '6.8.3';
+  const VER = '6.8.4';
 
   // ---------- 1. document-start:捕获游戏内部实例(必须赶在游戏初始化前) ----------
   const REFS = (window.__SCB_REFS__ = window.__SCB_REFS__ || { game: null, hud: null, world: null, market: null });
@@ -835,7 +836,7 @@
       if (now - rt.lastBadLog > 600000) { rt.lastBadLog = now; log('切图去' + NAMES[target] + '被游戏拒绝(可能主线任务没到),10 分钟内不试这张'); }
     }
   }
-  // ---------- 10.7 自动卖钻(v6.8,用户授权:100 颗一单、USDT、第二低单价、在架保持 2 单、10 分钟一轮) ----------
+  // ---------- 10.7 自动卖钻(v6.8,用户授权:100 颗一单、USDT、最低单价同价、在架保持 2 单、10 分钟一轮) ----------
   bot.mktRt = { lastCheck: 0, busy: false, noModuleLogAt: 0 };
   function tradableNow(mk) {
     const g = REFS.game; if (!g) return 0;
@@ -892,7 +893,7 @@
       }
       if (!pool.length) { log('💰 市场巡检:市场上没有别人的 USDT 钻石单,没参考价,本轮不挂'); return; }
       pool.sort((a, b) => (a.price / a.qty) - (b.price / b.qty));
-      const ref = pool.length >= 2 ? pool[1] : pool[0]; // 第二低;只有一单时就按那单
+      const ref = pool[0]; // 全服当前最低单价(用户口径:与最低价同价即可)
       const unitCents = ref.price / ref.qty;
       const price = Math.max(1, Math.round(unitCents * 100)); // 100 颗的总价(美分)
       let need = 2 - active.length, made = 0;
@@ -1116,7 +1117,7 @@
     p.style.cssText = 'position:fixed;left:10px;bottom:10px;z-index:99999;width:308px;background:rgba(12,14,20,.92);color:#e8e6df;border:1px solid #b8860b;border-radius:10px;font:12px/1.5 system-ui,sans-serif;padding:8px 10px;box-shadow:0 4px 18px rgba(0,0,0,.5)';
     p.innerHTML =
       '<div id="scb-head" style="display:flex;justify-content:space-between;align-items:center;cursor:move;user-select:none">' +
-      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.8.3</b>' +
+      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.8.4</b>' +
       '<span id="scb-fold" style="cursor:pointer;padding:0 6px;color:#ffd75e">—</span></div>' +
       '<div id="scb-body">' +
       '<button id="scb-btn" style="width:100%;margin:6px 0;padding:6px;background:#b8860b;color:#111;border:0;border-radius:6px;font-weight:700;cursor:pointer">▶ 开始自动挖矿</button>' +
@@ -1154,7 +1155,7 @@
     });
     head.addEventListener('pointerup', () => { drag = null; });
     renderCfgButtons();
-    log('v6.8.3 就绪:进游戏自动开启(点过停止的除外)。');
+    log('v6.8.4 就绪:进游戏自动开启(点过停止的除外)。');
   }
   const CFG_DEFS = [['attack', '⚔攻击'], ['boss', '👹大怪'], ['cycle', '🗺️切图'], ['sell', '💰卖钻'], ['forge', '🔨升武器'], ['build', '🏠升老家'], ['hire', '👥招募'], ['miners', '⛏派矿工'], ['repair', '🧱修墙']];
   function renderCfgButtons() {
@@ -1216,7 +1217,7 @@
         bot.startedAt = Date.now();
         try { localStorage.setItem('scb_auto', '1'); } catch (e) {}
         if (elBtn) elBtn.textContent = '⏹ 停止';
-        log('Bot v6.8.3 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
+        log('Bot v6.8.4 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
         bot.tickTimer = setInterval(tick, 100);
         decide();
       }

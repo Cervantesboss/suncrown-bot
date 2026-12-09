@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Suncrown 自动挖矿 Bot
 // @namespace    suncrown-bot
-// @version      6.6.0
+// @version      6.6.1
 // @description  烈日王城自动采集:实时游戏状态直读(无存档滞后)+A*级城门绕行+自动招矿工/弩手/派矿工/修墙/升级+后台保活
 // @match        https://suncrown.tapegame.org/*
 // @run-at       document-start
@@ -10,6 +10,8 @@
 // @downloadURL  https://raw.githubusercontent.com/Cervantesboss/suncrown-bot/main/suncrown-bot.user.js
 // ==/UserScript==
 /*
+ * v6.6.1:省钻守卫改绑定钻口径(用户定):绑定钻卖不掉(市场校验实证),升老家成本能被绑定钻覆盖就照常升;
+ * 看门狗同步改盯"可交易钻"(总数−绑定),绑定钻花掉不报警;万一游戏先扣可交易钻,看门狗会逮住并自动关开关。
  * v6.6.0:最大化钻石专项(2026-12-09 晚观察 11.5 分钟实测 +48 钻后定):
  * ①省钻守卫:老家 14 级起升级成本含钻(下一级 188 颗),升老家前先读游戏 nextLevel 成本,含钻就不升;另加家务钻石看门狗,
  *   家务期间钻石变少就报警并自动关掉升老家/升武器开关。②世界首领即时优先:观察实证旧版忙着打普通怪把首领窗口错过了——
@@ -50,7 +52,7 @@
  */
 (function () {
   'use strict';
-  const VER = '6.6.0';
+  const VER = '6.6.1';
 
   // ---------- 1. document-start:捕获游戏内部实例(必须赶在游戏初始化前) ----------
   const REFS = (window.__SCB_REFS__ = window.__SCB_REFS__ || { game: null, hud: null, world: null });
@@ -524,6 +526,12 @@
       }
     }
   }
+  // 绑定钻读取(v6.6.1):绑定钻不能在市场卖(游戏 sell 校验实证),花它不亏可交易钻;只在实时模式读得到,读不到返回 null
+  function boundGems() {
+    const g = REFS.game;
+    if (bot.live && g && typeof g.gemBound === 'number' && isFinite(g.gemBound)) return Math.max(0, Math.floor(g.gemBound));
+    return null;
+  }
   async function upgradeShelterWeapon() {
     const g = REFS.game;
     const st = bot.state; if (!st) return;
@@ -536,8 +544,14 @@
         try { const nl = g.nextLevel; if (nl && nl.cost) gemCost = nl.cost.gem || 0; } catch (e) {}
         if (gemCost === null && cur.shelter.lv >= 14) gemCost = 1; // 读不到成本且已到含钻等级:按含钻处理,不赌
         if (gemCost > 0) {
-          if (Date.now() - (bot.lastBuildSkipLog || 0) > 600000) { bot.lastBuildSkipLog = Date.now(); log('🏠 升老家下一级要花钻石' + (gemCost > 1 ? '(' + gemCost + ' 颗)' : '') + ',已跳过(省钻模式)'); }
-          break;
+          const bound = boundGems();
+          if (bound !== null && bound >= gemCost) {
+            // v6.6.1:绑定钻够抵成本→照常升级(花的是卖不掉的绑定钻);扣款顺序由看门狗事后验可交易钻兜底
+            if (Date.now() - (bot.lastBoundBuildLog || 0) > 600000) { bot.lastBoundBuildLog = Date.now(); log('🏠 升老家花 ' + gemCost + ' 颗绑定钻(卖不掉的那种),可交易钻不动,照常升级'); }
+          } else {
+            if (Date.now() - (bot.lastBuildSkipLog || 0) > 600000) { bot.lastBuildSkipLog = Date.now(); log('🏠 升老家下一级要花钻石' + (gemCost > 1 ? '(' + gemCost + ' 颗)' : '') + ',绑定钻不够抵,已跳过(省钻模式)'); }
+            break;
+          }
         }
       } else if (cur.shelter.lv >= 14) break; // 存档模式读不到成本,14 级起不升,防烧钻
       const lvB = cur.shelter.lv, wB = cur.hero.w;
@@ -561,6 +575,8 @@
     if (bot.busy || !bot.running) return;
     bot.busy = true;
     const gemBefore = bot.state && bot.state.inv ? bot.state.inv.gem : null;
+    const boundBefore = boundGems();
+    const tradableBefore = (gemBefore !== null && boundBefore !== null) ? gemBefore - boundBefore : null;
     try {
       releaseAll();
       if (bot.cfg.repair) await repairWall();
@@ -573,9 +589,13 @@
       log('家务干完一趟');
     } catch (e) { log('家务出错:' + e.message); }
     bot.busy = false;
-    // v6.6 钻石看门狗:家务期间钻石变少=有动作在烧钻(升老家/升武器),报警并自动关掉那两个开关止损
-    if (gemBefore !== null && bot.state && bot.state.inv && bot.state.inv.gem < gemBefore) {
-      log('⚠️ 家务期间钻石少了 ' + (gemBefore - bot.state.inv.gem) + ' 颗!已自动关掉升老家/升武器开关防继续烧钻');
+    // v6.6 钻石看门狗(v6.6.1 改盯可交易钻):家务期间可交易钻变少=有动作在烧真钻,报警并自动关掉升老家/升武器开关止损;只花绑定钻不报警
+    const boundAfter = boundGems();
+    const tradableAfter = (bot.state && bot.state.inv && boundAfter !== null) ? bot.state.inv.gem - boundAfter : null;
+    const tradableLost = (tradableBefore !== null && tradableAfter !== null) ? tradableBefore - tradableAfter
+      : (gemBefore !== null && bot.state && bot.state.inv ? gemBefore - bot.state.inv.gem : 0);
+    if (tradableLost > 0) {
+      log('⚠️ 家务期间可交易钻石少了 ' + tradableLost + ' 颗!已自动关掉升老家/升武器开关防继续烧钻');
       bot.cfg.build = false; bot.cfg.forge = false; saveCfg();
     }
   }
@@ -931,7 +951,7 @@
     p.style.cssText = 'position:fixed;left:10px;bottom:10px;z-index:99999;width:308px;background:rgba(12,14,20,.92);color:#e8e6df;border:1px solid #b8860b;border-radius:10px;font:12px/1.5 system-ui,sans-serif;padding:8px 10px;box-shadow:0 4px 18px rgba(0,0,0,.5)';
     p.innerHTML =
       '<div id="scb-head" style="display:flex;justify-content:space-between;align-items:center;cursor:move;user-select:none">' +
-      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.6</b>' +
+      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.6.1</b>' +
       '<span id="scb-fold" style="cursor:pointer;padding:0 6px;color:#ffd75e">—</span></div>' +
       '<div id="scb-body">' +
       '<button id="scb-btn" style="width:100%;margin:6px 0;padding:6px;background:#b8860b;color:#111;border:0;border-radius:6px;font-weight:700;cursor:pointer">▶ 开始自动挖矿</button>' +
@@ -969,7 +989,7 @@
     });
     head.addEventListener('pointerup', () => { drag = null; });
     renderCfgButtons();
-    log('v6.6 就绪:进游戏自动开启(点过停止的除外)。');
+    log('v6.6.1 就绪:进游戏自动开启(点过停止的除外)。');
   }
   const CFG_DEFS = [['attack', '⚔攻击'], ['boss', '👹大怪'], ['forge', '🔨升武器'], ['build', '🏠升老家'], ['hire', '👥招募'], ['miners', '⛏派矿工'], ['repair', '🧱修墙']];
   function renderCfgButtons() {
@@ -1031,7 +1051,7 @@
         bot.startedAt = Date.now();
         try { localStorage.setItem('scb_auto', '1'); } catch (e) {}
         if (elBtn) elBtn.textContent = '⏹ 停止';
-        log('Bot v6.6 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
+        log('Bot v6.6.1 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
         bot.tickTimer = setInterval(tick, 100);
         decide();
       }

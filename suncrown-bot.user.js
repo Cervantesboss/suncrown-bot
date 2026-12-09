@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Suncrown 自动挖矿 Bot
 // @namespace    suncrown-bot
-// @version      6.6.1
+// @version      6.7.0
 // @description  烈日王城自动采集:实时游戏状态直读(无存档滞后)+A*级城门绕行+自动招矿工/弩手/派矿工/修墙/升级+后台保活
 // @match        https://suncrown.tapegame.org/*
 // @run-at       document-start
@@ -10,6 +10,9 @@
 // @downloadURL  https://raw.githubusercontent.com/Cervantesboss/suncrown-bot/main/suncrown-bot.user.js
 // ==/UserScript==
 /*
+ * v6.7.0:切图循环(用户拍板实测):切图零成本无冷却、一落地全图资源点刷新=每图 7 个钻石矿重置。
+ * 主角白天扫完本图钻石矿→回营→切到另一张已解锁图→再扫,两张最高的图对切;大怪/世界首领优先(进场传送不冲突),
+ * 落地自动重派矿工、清黑名单(节点 id 跨图重号);面板加「🗺️切图」开关(默认开)。注意:章节倍率 mul 不作用于钻石,切图赚的是刷新不是倍率。
  * v6.6.1:省钻守卫改绑定钻口径(用户定):绑定钻卖不掉(市场校验实证),升老家成本能被绑定钻覆盖就照常升;
  * 看门狗同步改盯"可交易钻"(总数−绑定),绑定钻花掉不报警;万一游戏先扣可交易钻,看门狗会逮住并自动关开关。
  * v6.6.0:最大化钻石专项(2026-12-09 晚观察 11.5 分钟实测 +48 钻后定):
@@ -52,7 +55,7 @@
  */
 (function () {
   'use strict';
-  const VER = '6.6.1';
+  const VER = '6.7.0';
 
   // ---------- 1. document-start:捕获游戏内部实例(必须赶在游戏初始化前) ----------
   const REFS = (window.__SCB_REFS__ = window.__SCB_REFS__ || { game: null, hud: null, world: null });
@@ -135,7 +138,7 @@
     stats: { startInv: null, kills: 0 },
     moKnown: null, fullBarracksKey: null, panel: null, logEl: null, statEl: null,
     startedAt: 0, tickTimer: null, uiTimer: null, lastUiMs: 0,
-    cfg: { attack: true, boss: true, forge: false, build: true, hire: true, miners: true, repair: true },
+    cfg: { attack: true, boss: true, cycle: true, forge: false, build: true, hire: true, miners: true, repair: true },
     keepAlive: { lastNativeFrame: 0, heartbeatMs: 0, audioOn: false, worker: null }
   };
   try { const savedCfg = JSON.parse(localStorage.getItem('scb_cfg') || 'null'); if (savedCfg) Object.assign(bot.cfg, savedCfg); } catch (e) {}
@@ -376,6 +379,11 @@
     const needHome = st.phase === 'night' || (st.phase === 'day' && st.left < homeEta() + 12) || st.hero.hp < 28;
     if (needHome) { goHome(st.phase === 'night' ? '天黑回家' : '提前回家'); return; }
     if (Math.hypot(bot.pos.x, bot.pos.z) < CAMP_R && st.phase === 'day') { bot.mode = 'home'; bot.modeT = 0; homeChores(); return; }
+    // v6.7 切图循环:本图钻石矿采空了就回营切图(而不是去砍树挖石头耗时间)
+    if (bot.cfg.cycle && st.phase === 'day' && Math.hypot(bot.pos.x, bot.pos.z) >= CAMP_R) {
+      const gemAlive = bot.nodes.some(n => n.kind === 'gem' && n.alive !== false && !(bot.blacklist.get(n.id) > Date.now()));
+      if (!gemAlive) { goHome('切图循环:本图钻石采完,回营切图'); return; }
+    }
     const t = pickTarget();
     if (t) setTarget(t); else goHome('附近没资源了,回家等刷新');
   }
@@ -765,6 +773,37 @@
     cand.sort((a, b) => (a.hp - b.hp) || (a.lv - b.lv)); // v6.5:1-10 级全打,先挑血少的清场最快
     await tryEnterBoss(cand[0], rec);
   }
+  // ---------- 10.6 切图循环(v6.7:切图刷新全图钻石矿,主角两张图对切着扫) ----------
+  bot.cycleRt = { lastTry: 0, badCh: new Map(), lastBadLog: 0 };
+  function cycleStep() {
+    const g = REFS.game, st = bot.state, rt = bot.cycleRt;
+    if (!g || !st || g.arena || g.down) return;
+    if (st.phase !== 'day' || st.left < 40) return; // 只能白天切,白天剩太少不折腾(回营+再出门来不及)
+    if (Math.hypot(bot.pos.x, bot.pos.z) >= CAMP_R) return; // 只在营地里切(游戏规定)
+    if (st.hero.hp < (st.maxHp || 100) * 0.5) return; // 血太少先在家养好
+    if (Date.now() - rt.lastTry < 8000) return;
+    const gemAlive = bot.nodes.some(n => n.kind === 'gem' && n.alive !== false);
+    if (gemAlive) return; // 本图还有钻石矿:让 decide 带主角出去扫,扫空回来再切
+    const UNLOCK = [0, 6, 13, 21, 36, 42, 50];
+    const NAMES = ['沙漠', '草地', '戈壁', '城池', '雪原', '盐湖', '火山'];
+    const lv = st.shelter.lv, now = Date.now();
+    const cands = UNLOCK.map((u, i) => i).filter(i => lv >= UNLOCK[i] && i !== g.ch && !(rt.badCh.get(i) > now));
+    if (!cands.length) return;
+    const target = Math.max.apply(null, cands); // 往最高的图切;在最高图时自然落到次高图,形成对切
+    rt.lastTry = now;
+    const fromCh = g.ch, hud = REFS.hud;
+    let ok = false;
+    try { ok = !!(hud && typeof hud.onTravel === 'function' && hud.onTravel(target)); } catch (e) {}
+    if (ok && REFS.game && REFS.game.ch === target) {
+      log('🗺️ 切图:' + NAMES[fromCh] + '→' + NAMES[target] + ',新图 7 个钻石矿已刷新');
+      bot.blacklist.clear(); // 节点 id 跨图重号,旧黑名单作废
+      bot.target = null; bot.mode = 'idle'; bot.modeT = 0;
+      sendMiners(); // 切图会把外派重置为关,落地立刻重派(它自己会验营地/冷却)
+    } else {
+      rt.badCh.set(target, now + 600000);
+      if (now - rt.lastBadLog > 600000) { rt.lastBadLog = now; log('切图去' + NAMES[target] + '被游戏拒绝(可能主线任务没到),10 分钟内不试这张'); }
+    }
+  }
   function arenaFight() {
     const g = REFS.game; if (!g || !g.arena) return;
     bot.mode = 'arena';
@@ -880,6 +919,7 @@
     }
     // v6.2:大怪全自动检测(节流扫描,异步不阻塞主循环)
     if (bot.cfg.boss && bot.live) { bossSweep(); pollWorldBoss(); if (!bot.busy) { instantWorldBoss(); instantBossCheck(); maybeBossScan(); } }
+    if (bot.cfg.cycle && bot.live && !bot.busy) cycleStep();
 
     let wantMove = false, wantAttack = false;
     if (bot.mode === 'go') {
@@ -951,7 +991,7 @@
     p.style.cssText = 'position:fixed;left:10px;bottom:10px;z-index:99999;width:308px;background:rgba(12,14,20,.92);color:#e8e6df;border:1px solid #b8860b;border-radius:10px;font:12px/1.5 system-ui,sans-serif;padding:8px 10px;box-shadow:0 4px 18px rgba(0,0,0,.5)';
     p.innerHTML =
       '<div id="scb-head" style="display:flex;justify-content:space-between;align-items:center;cursor:move;user-select:none">' +
-      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.6.1</b>' +
+      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.7</b>' +
       '<span id="scb-fold" style="cursor:pointer;padding:0 6px;color:#ffd75e">—</span></div>' +
       '<div id="scb-body">' +
       '<button id="scb-btn" style="width:100%;margin:6px 0;padding:6px;background:#b8860b;color:#111;border:0;border-radius:6px;font-weight:700;cursor:pointer">▶ 开始自动挖矿</button>' +
@@ -989,9 +1029,9 @@
     });
     head.addEventListener('pointerup', () => { drag = null; });
     renderCfgButtons();
-    log('v6.6.1 就绪:进游戏自动开启(点过停止的除外)。');
+    log('v6.7 就绪:进游戏自动开启(点过停止的除外)。');
   }
-  const CFG_DEFS = [['attack', '⚔攻击'], ['boss', '👹大怪'], ['forge', '🔨升武器'], ['build', '🏠升老家'], ['hire', '👥招募'], ['miners', '⛏派矿工'], ['repair', '🧱修墙']];
+  const CFG_DEFS = [['attack', '⚔攻击'], ['boss', '👹大怪'], ['cycle', '🗺️切图'], ['forge', '🔨升武器'], ['build', '🏠升老家'], ['hire', '👥招募'], ['miners', '⛏派矿工'], ['repair', '🧱修墙']];
   function renderCfgButtons() {
     const box = document.getElementById('scb-cfg'); if (!box) return;
     box.innerHTML = '';
@@ -1051,7 +1091,7 @@
         bot.startedAt = Date.now();
         try { localStorage.setItem('scb_auto', '1'); } catch (e) {}
         if (elBtn) elBtn.textContent = '⏹ 停止';
-        log('Bot v6.6.1 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
+        log('Bot v6.7 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
         bot.tickTimer = setInterval(tick, 100);
         decide();
       }

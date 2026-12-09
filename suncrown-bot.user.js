@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Suncrown 自动挖矿 Bot
 // @namespace    suncrown-bot
-// @version      6.10.2
+// @version      6.10.3
 // @description  烈日王城自动采集:实时游戏状态直读(无存档滞后)+A*级城门绕行+自动招矿工/弩手/派矿工/修墙/升级+后台保活
 // @match        https://suncrown.tapegame.org/*
 // @run-at       document-start
@@ -10,6 +10,9 @@
 // @downloadURL  https://raw.githubusercontent.com/Cervantesboss/suncrown-bot/main/suncrown-bot.user.js
 // ==/UserScript==
 /*
+ * v6.10.3:自动挂圣物(用户 2026-12-10 口径):身上圣物总数>5 的部分挂出去、保持 5 件;一件一单、USDT 计价、按该种类的全服 USDT
+ * 最低价挂(BEM 单一律不看,钻石本来也只看 USDT);在架圣物单高于该种最低价就下架重挂;每 10 分钟巡检,与卖钻同节奏。卖的顺序:稀有度低
+ * 的先出(rar 2→3→4)、同稀有度数量多的先出,留下的 5 件是最稀有的。可卖数用游戏自己的 rwSellable(未绑定圣物)。面板加「🔮圣物」开关(默认开)。
  * v6.10.2:卖钻加持有底线(用户 2026-12-10 口径):持有钻石总数<300 就停止挂单(本轮不补单、不改价);补单循环里每单前也验一次,
  * 上一单挂完持有掉到 300 以下就停,不硬凑满 3 单。
  * v6.10.1:顺路开箱补途中改道——实测 v6.10 只在选点时看脚边箱子,走路途中路过箱子不改道,10 分钟 0 箱;本版走路
@@ -164,7 +167,7 @@
     stats: { startInv: null, kills: 0 },
     moKnown: null, fullBarracksKey: null, panel: null, logEl: null, statEl: null,
     startedAt: 0, tickTimer: null, uiTimer: null, lastUiMs: 0,
-    cfg: { attack: true, boss: true, cycle: true, crate: true, quest: true, sell: true, forge: false, build: true, hire: true, miners: true, repair: true },
+    cfg: { attack: true, boss: true, cycle: true, crate: true, quest: true, sell: true, relic: true, forge: false, build: true, hire: true, miners: true, repair: true },
     keepAlive: { lastNativeFrame: 0, heartbeatMs: 0, audioOn: false, worker: null }
   };
   try { const savedCfg = JSON.parse(localStorage.getItem('scb_cfg') || 'null'); if (savedCfg) Object.assign(bot.cfg, savedCfg); } catch (e) {}
@@ -949,6 +952,107 @@
       log('💰 卖钻巡检出错,本轮跳过:' + (e && e.message ? String(e.message).slice(0, 60) : '未知错误'));
     } finally { rt.busy = false; }
   }
+  // ---------- 10.7b 自动挂圣物(v6.10.3:用户 2026-12-10 口径:身上圣物超 5 件就挂出去、保持 5 件;定价=该种类的全服 USDT 最低价,BEM 单一律不看;改价与钻石同一套路,每 10 分钟巡检) ----------
+  // 圣物表(源码 Ui):每种上限 5 层;稀有度 rar 2/3/4,卖的时候稀有度低的先出、同稀有度数量多的先出,留下的 5 件是最稀有的
+  const RELIC_RAR = { amulet: 3, lionheart: 3, feather: 3, boots: 2, fang: 4, scarab: 3, waterskin: 2, magnet: 2, lucky: 3, crit: 4, brick: 3, sunstone: 3, warhorn: 3, thorns: 3, spring: 4, lantern: 2 };
+  const RELIC_ZH = { amulet: '法老护符', lionheart: '狮心', feather: '风之羽', boots: '沙行靴', fang: '吸血獠牙', scarab: '圣甲虫甲', waterskin: '骆驼水囊', magnet: '磁石', lucky: '幸运金币', crit: '鹰眼', brick: '金砖', sunstone: '太阳石', warhorn: '战号', thorns: '荆棘墙', spring: '绿洲泉', lantern: '守夜灯' };
+  const relicName = k => RELIC_ZH[k] || k;
+  function relicHeldTotal() {
+    const g = REFS.game; if (!g || !g.relics) return 0;
+    return Object.values(g.relics).reduce((a, b) => a + (Math.floor(b) || 0), 0);
+  }
+  function relicSellable(key) { // 游戏自己的可卖数(rwSellable:未绑定的链上+游戏内圣物);没有就读游戏内持有数
+    const g = REFS.game; if (!g) return 0;
+    try { if (typeof g.rwSellable === 'function') return Math.max(0, Math.floor(g.rwSellable(key)) || 0); } catch (e) {}
+    return Math.floor((g.relics && g.relics[key]) || 0);
+  }
+  bot.relicRt = { lastCheck: 0, busy: false, noModuleLogAt: 0 };
+  async function relicPatrol() {
+    const rt = bot.relicRt;
+    if (rt.busy || Date.now() - rt.lastCheck < 600000) return; // 10 分钟一轮,和卖钻同节奏
+    const g = REFS.game, mk = REFS.market;
+    if (!g || !bot.live || !bot.cfg.relic) return;
+    if (g.arena) return; // 竞技场里不折腾,出来再查(不占本轮名额)
+    rt.lastCheck = Date.now(); rt.busy = true;
+    try {
+      let api = null, flushFn = async () => {}, changedFn = async () => {};
+      if (mk && mk.net && typeof mk.net.api === 'function') {
+        api = mk.net.api.bind(mk.net);
+        flushFn = async () => { try { await mk.flush(); } catch (e) {} };
+        changedFn = async () => { try { await mk.onChanged(); } catch (e) {} };
+      } else {
+        const net = (REFS.world && REFS.world.net) || (REFS.hud && REFS.hud.net) || null;
+        if (net && typeof net.api === 'function') {
+          api = net.api.bind(net);
+          flushFn = async () => { try { if (typeof net.flush === 'function' && g.save) await net.flush(g.save()); } catch (e) {} };
+          if (Date.now() - rt.noModuleLogAt > 1800000) { rt.noModuleLogAt = Date.now(); log('🔮 卖圣物:市场面板没打开过,改走直连通道挂单'); }
+        }
+      }
+      if (!api) {
+        rt.lastCheck = Date.now() - 540000; // 通道还没就绪:60 秒后重试,不占 10 分钟名额
+        if (Date.now() - rt.noModuleLogAt > 1800000) { rt.noModuleLogAt = Date.now(); log('🔮 卖圣物:市场通道还没就绪,稍后自动重试'); }
+        return;
+      }
+      let mine = null;
+      try { mine = await api('/market/mine?lang=zh'); } catch (e) {}
+      if (!mine) { log('🔮 卖圣物:查我的挂单失败,本轮跳过'); return; }
+      const myRelics = (mine.listings || []).filter(l => l && l.kind === 'relic' && l.token === 'USDT');
+      const active = myRelics.filter(l => !/cancel|expired|sold|done|filled/i.test(String(l.status || '')));
+      const myIds = new Set(myRelics.map(l => l.id));
+      // 全服在售圣物单:一次翻页拉全,按种类算 USDT 最低价(只看 USDT,BEM 单一律忽略——用户 2026-12-10 口径),排除自己的单
+      const lowByKey = {};
+      for (let page = 0; page < 5; page++) {
+        let res = null;
+        try { res = await api('/market?kind=relic&sort=price&page=' + page); } catch (e) { break; }
+        const list = (res && res.list) || [];
+        for (const l of list) {
+          if (l && l.kind === 'relic' && l.token === 'USDT' && l.item && l.price > 0 && !myIds.has(l.id)) {
+            if (lowByKey[l.item] == null || l.price < lowByKey[l.item]) lowByKey[l.item] = l.price;
+          }
+        }
+        if (!res || !res.more) break;
+      }
+      // A. 改价:在架的圣物单高于该种类的全服 USDT 最低价时,下架按最低价重挂(下架只限自己的 USDT 圣物单;持有不变,不动 5 件底线)
+      for (const l of active) {
+        const key = l.item; if (!key) continue;
+        const low = lowByKey[key];
+        if (low == null) continue; // 该种没人挂 USDT 单,无参考价不动
+        if (!(l.price > low + 1e-9)) continue; // 已是最低或更低,不动
+        await api('/market/cancel', { method: 'POST', body: { id: l.id } });
+        await changedFn();
+        log('🔮 改价:已下架' + relicName(key) + '(' + (l.price / 100).toFixed(2) + ' USDT)');
+        await sleep(1500); // 等下架的圣物退回库存再重挂
+        if (relicSellable(key) < 1) { log('🔮 改价:' + relicName(key) + '退回后可卖数为 0,新单下一轮补上'); continue; }
+        await flushFn();
+        await api('/market/list', { method: 'POST', body: { kind: 'relic', token: 'USDT', price: low, item: key } });
+        await changedFn();
+        log('🔮 改价完成:' + relicName(key) + '按全服 USDT 最低价 ' + (low / 100).toFixed(2) + ' USDT 重挂');
+      }
+      // B. 补挂:持有总数>5 的部分一件一件挂出去;稀有度低的先卖、同稀有度数量多的先卖;每挂一件重算持有
+      const skipKeys = new Set();
+      let guard = 0, made = 0;
+      while (relicHeldTotal() > 5 && guard++ < 20) {
+        const cands = Object.keys(RELIC_RAR)
+          .filter(k => !skipKeys.has(k))
+          .map(k => ({ key: k, rar: RELIC_RAR[k], n: relicSellable(k) }))
+          .filter(c => c.n > 0);
+        if (!cands.length) { log('🔮 圣物持有 ' + relicHeldTotal() + ' 件超 5,但没有可卖的(可能都在架上),本轮停'); break; }
+        cands.sort((a, b) => a.rar - b.rar || b.n - a.n);
+        const pick = cands[0];
+        const low = lowByKey[pick.key];
+        if (low == null) { log('🔮 ' + relicName(pick.key) + '没有 USDT 参考价(只有 BEM 单或无人挂),跳过该种'); skipKeys.add(pick.key); continue; }
+        await flushFn();
+        await api('/market/list', { method: 'POST', body: { kind: 'relic', token: 'USDT', price: low, item: pick.key } });
+        await changedFn();
+        made++;
+        log('🔮 已挂出' + relicName(pick.key) + ' 1 件,' + (low / 100).toFixed(2) + ' USDT(按该种全服 USDT 最低价,持有剩 ' + relicHeldTotal() + ' 件)');
+        await sleep(600);
+      }
+      if (!made && relicHeldTotal() <= 5) log('🔮 圣物持有 ' + relicHeldTotal() + ' 件≤5,本轮不挂');
+    } catch (e) {
+      log('🔮 卖圣物巡检出错,本轮跳过:' + (e && e.message ? String(e.message).slice(0, 60) : '未知错误'));
+    } finally { rt.busy = false; }
+  }
   function arenaFight() {
     const g = REFS.game; if (!g || !g.arena) return;
     bot.mode = 'arena';
@@ -1118,6 +1222,7 @@
     if (bot.cfg.boss && bot.live) { bossSweep(); pollWorldBoss(); if (!bot.busy) { instantWorldBoss(); instantBossCheck(); maybeBossScan(); } }
     if (bot.cfg.cycle && bot.live && !bot.busy) cycleStep();
     if (bot.cfg.sell && bot.live && !bot.busy) marketPatrol();
+    if (bot.cfg.relic && bot.live && !bot.busy) relicPatrol();
 
     let wantMove = false, wantAttack = false;
     if (bot.mode === 'go') {
@@ -1242,7 +1347,7 @@
     renderCfgButtons();
     log('v6.10.2 就绪:进游戏自动开启(点过停止的除外)。');
   }
-  const CFG_DEFS = [['attack', '⚔攻击'], ['boss', '👹大怪'], ['cycle', '🗺️切图'], ['crate', '📦开箱'], ['quest', '🎯任务'], ['sell', '💰卖钻'], ['forge', '🔨升武器'], ['build', '🏠升老家'], ['hire', '👥招募'], ['miners', '⛏派矿工'], ['repair', '🧱修墙']];
+  const CFG_DEFS = [['attack', '⚔攻击'], ['boss', '👹大怪'], ['cycle', '🗺️切图'], ['crate', '📦开箱'], ['quest', '🎯任务'], ['sell', '💰卖钻'], ['relic', '🔮圣物'], ['forge', '🔨升武器'], ['build', '🏠升老家'], ['hire', '👥招募'], ['miners', '⛏派矿工'], ['repair', '🧱修墙']];
   function renderCfgButtons() {
     const box = document.getElementById('scb-cfg'); if (!box) return;
     box.innerHTML = '';

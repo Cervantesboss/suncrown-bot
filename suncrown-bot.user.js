@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Suncrown 自动挖矿 Bot
 // @namespace    suncrown-bot
-// @version      6.2.0
+// @version      6.2.1
 // @description  烈日王城自动采集:实时游戏状态直读(无存档滞后)+A*级城门绕行+自动招矿工/弩手/派矿工/修墙/升级+后台保活
 // @match        https://suncrown.tapegame.org/*
 // @run-at       document-start
@@ -10,6 +10,8 @@
 // @downloadURL  https://raw.githubusercontent.com/Cervantesboss/suncrown-bot/main/suncrown-bot.user.js
 // ==/UserScript==
 /*
+ * v6.2.1:打完大怪的结算弹窗(.d-arenacard)自动关——点它自带的 .rmclose(不是「回大地图」),出现约 1 秒后关,
+ * 还在"正在报给服务器"阶段(无关闭按钮)时不关。用户实测世界首领打完后结算画面一直挂着挡事。
  * v6.2.0(用户拍板):大怪全自动——面板加「👹大怪」开关(默认开)。捕获大地图实例(world),静默刷新大地图数据,
  * 发现大怪按游戏推荐等级(老家lv/4+1)选等级最接近的一只,立刻调 onBossFight 进场;世界首领走 /world/wboss 接口轮询,
  * 存活且今日有次数就优先打(奖励极品矿+圣物)。进场后集火 arenaBoss 本体(它一倒战斗立刻结束),主角追打+空格连击;
@@ -36,7 +38,7 @@
  */
 (function () {
   'use strict';
-  const VER = '6.2.0';
+  const VER = '6.2.1';
 
   // ---------- 1. document-start:捕获游戏内部实例(必须赶在游戏初始化前) ----------
   const REFS = (window.__SCB_REFS__ = window.__SCB_REFS__ || { game: null, hud: null, world: null });
@@ -551,7 +553,7 @@
   }
 
   // ---------- 10.5 大怪全自动(v6.2:大地图大怪+世界首领,检测到立刻进场打) ----------
-  bot.bossRt = { lastScan: 0, lastFightAt: 0, lastRefresh: 0, lastWbPoll: 0, scanBusy: false, failIds: new Map(), tries: new Map(), wasArena: false, dealt: 0 };
+  bot.bossRt = { lastScan: 0, lastFightAt: 0, lastRefresh: 0, lastWbPoll: 0, scanBusy: false, failIds: new Map(), tries: new Map(), wasArena: false, dealt: 0, lastPopupScan: 0, resultSeenAt: 0 };
   function worldRef() { const w = REFS.world; return (w && typeof w.onBossFight === 'function') ? w : null; }
   function maybeBossScan() {
     const rt = bot.bossRt, now = Date.now();
@@ -618,6 +620,23 @@
     if (!boss) { releaseAll(); return; }
     const r = (g.cfg && g.cfg.enemies && g.cfg.enemies[boss.kind] && g.cfg.enemies[boss.kind].radius) || 1.2;
     steerTo(boss.x, boss.z, Math.max(1.6, r + 0.9), true);
+  }
+  // 打完的结算弹窗:游戏自己不会关,Bot 替它点自带的关闭按钮(.rmclose);还在上报服务器(没按钮)时等结果出来再关
+  function dismissArenaResult() {
+    const rt = bot.bossRt;
+    try {
+      const card = document.querySelector('.d-arenacard');
+      const modal = card && card.parentElement;
+      if (!card || !modal || modal.classList.contains('hidden')) { rt.resultSeenAt = 0; return; }
+      const btn = card.querySelector('.rmclose');
+      if (!btn) { rt.resultSeenAt = 0; return; } // 还在"正在报给服务器…"阶段
+      const now = Date.now();
+      if (!rt.resultSeenAt) { rt.resultSeenAt = now; return; }
+      if (now - rt.resultSeenAt < 1000) return; // 让结果闪现约 1 秒再关,免得像没打过
+      rt.resultSeenAt = 0;
+      btn.click();
+      log('已自动关掉大怪结算画面');
+    } catch (e) { /* DOM 抖动忽略 */ }
   }
 
   // ---------- 11. 主循环(setInterval 100ms;实时位置驱动+按键防失步) ----------
@@ -686,6 +705,8 @@
       else if (out === true) bot.moKnown = true;
     }
 
+    // v6.2.1:大怪结算弹窗自动关(节流扫 DOM,手动打的也一并关)
+    if (nowMs - bot.bossRt.lastPopupScan > 800) { bot.bossRt.lastPopupScan = nowMs; dismissArenaResult(); }
     // v6.2:大怪竞技场进行中→专心打完,盖过一切日常模式;攻城演武不接管,只松键旁观
     const gNow = bot.live ? REFS.game : null;
     if (bot.bossRt.wasArena && !(gNow && gNow.arena)) {
@@ -773,7 +794,7 @@
     p.style.cssText = 'position:fixed;left:10px;bottom:10px;z-index:99999;width:308px;background:rgba(12,14,20,.92);color:#e8e6df;border:1px solid #b8860b;border-radius:10px;font:12px/1.5 system-ui,sans-serif;padding:8px 10px;box-shadow:0 4px 18px rgba(0,0,0,.5)';
     p.innerHTML =
       '<div id="scb-head" style="display:flex;justify-content:space-between;align-items:center;cursor:move;user-select:none">' +
-      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.2</b>' +
+      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.2.1</b>' +
       '<span id="scb-fold" style="cursor:pointer;padding:0 6px;color:#ffd75e">—</span></div>' +
       '<div id="scb-body">' +
       '<button id="scb-btn" style="width:100%;margin:6px 0;padding:6px;background:#b8860b;color:#111;border:0;border-radius:6px;font-weight:700;cursor:pointer">▶ 开始自动挖矿</button>' +
@@ -811,7 +832,7 @@
     });
     head.addEventListener('pointerup', () => { drag = null; });
     renderCfgButtons();
-    log('v6.2 就绪:进游戏自动开启(点过停止的除外)。');
+    log('v6.2.1 就绪:进游戏自动开启(点过停止的除外)。');
   }
   const CFG_DEFS = [['attack', '⚔攻击'], ['boss', '👹大怪'], ['forge', '🔨升武器'], ['build', '🏠升老家'], ['hire', '👥招募'], ['miners', '⛏派矿工'], ['repair', '🧱修墙']];
   function renderCfgButtons() {
@@ -873,7 +894,7 @@
         bot.startedAt = Date.now();
         try { localStorage.setItem('scb_auto', '1'); } catch (e) {}
         if (elBtn) elBtn.textContent = '⏹ 停止';
-        log('Bot v6.2 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
+        log('Bot v6.2.1 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
         bot.tickTimer = setInterval(tick, 100);
         decide();
       }

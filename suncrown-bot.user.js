@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Suncrown 自动挖矿 Bot
 // @namespace    suncrown-bot
-// @version      6.2.1
+// @version      6.3.0
 // @description  烈日王城自动采集:实时游戏状态直读(无存档滞后)+A*级城门绕行+自动招矿工/弩手/派矿工/修墙/升级+后台保活
 // @match        https://suncrown.tapegame.org/*
 // @run-at       document-start
@@ -10,6 +10,9 @@
 // @downloadURL  https://raw.githubusercontent.com/Cervantesboss/suncrown-bot/main/suncrown-bot.user.js
 // ==/UserScript==
 /*
+ * v6.3.0:修"只打世界首领、普通大怪一只不打"——大地图数据按区域给,旧版只刷老家半径 30 那块,别处的大怪根本不进数据。
+ * 改成全图分片扫描:轮流用 worldArea 扫 4 个扇区(半径 40)拼全图,走游戏自己的 merge 合并;扫描不分昼夜先行,
+ * 这样白天一到就能立刻挑怪进场。顺带加扫描日志(大怪数量变化/有怪却暂不打的原因)。
  * v6.2.1:打完大怪的结算弹窗(.d-arenacard)自动关——点它自带的 .rmclose(不是「回大地图」),出现约 1 秒后关,
  * 还在"正在报给服务器"阶段(无关闭按钮)时不关。用户实测世界首领打完后结算画面一直挂着挡事。
  * v6.2.0(用户拍板):大怪全自动——面板加「👹大怪」开关(默认开)。捕获大地图实例(world),静默刷新大地图数据,
@@ -38,7 +41,7 @@
  */
 (function () {
   'use strict';
-  const VER = '6.2.1';
+  const VER = '6.3.0';
 
   // ---------- 1. document-start:捕获游戏内部实例(必须赶在游戏初始化前) ----------
   const REFS = (window.__SCB_REFS__ = window.__SCB_REFS__ || { game: null, hud: null, world: null });
@@ -553,7 +556,7 @@
   }
 
   // ---------- 10.5 大怪全自动(v6.2:大地图大怪+世界首领,检测到立刻进场打) ----------
-  bot.bossRt = { lastScan: 0, lastFightAt: 0, lastRefresh: 0, lastWbPoll: 0, scanBusy: false, failIds: new Map(), tries: new Map(), wasArena: false, dealt: 0, lastPopupScan: 0, resultSeenAt: 0 };
+  bot.bossRt = { lastScan: 0, lastFightAt: 0, lastRefresh: 0, lastWbPoll: 0, scanBusy: false, failIds: new Map(), tries: new Map(), wasArena: false, dealt: 0, lastPopupScan: 0, resultSeenAt: 0, sectorIdx: 0, lastBossCount: -1, lastSkipLog: 0 };
   function worldRef() { const w = REFS.world; return (w && typeof w.onBossFight === 'function') ? w : null; }
   function maybeBossScan() {
     const rt = bot.bossRt, now = Date.now();
@@ -564,8 +567,25 @@
   async function bossScan() {
     const g = REFS.game, w = worldRef(), rt = bot.bossRt, st = bot.state;
     if (!g || !w || !st) return;
-    if (st.phase !== 'day' || st.left < 30 || g.arena || g.down) return; // 游戏规定:只能白天、主角没倒下、没在别的战斗里
     const now = Date.now();
+    // 全图分片扫描(v6.3):不分昼夜先扫——大地图按区域给数据,只刷老家半径 30 那块永远看不见别处的大怪;
+    // 轮流扫 4 个扇区(半径 40)拼全图,走游戏自己的 merge 合并进 data.bosses,白天一到就能立刻挑怪
+    if (now - rt.lastRefresh > 10000) {
+      rt.lastRefresh = now;
+      const SECTORS = [[30, 30], [90, 30], [30, 90], [90, 90]];
+      const sec = SECTORS[rt.sectorIdx % SECTORS.length]; rt.sectorIdx++;
+      try {
+        if (w.net && typeof w.net.worldArea === 'function' && typeof w.merge === 'function') {
+          w.merge(await w.net.worldArea(sec[0], sec[1], 40));
+        } else if (typeof w.refresh === 'function') { await w.refresh(); }
+      } catch (e) { /* 接口抖动忽略,下一轮再扫 */ }
+      const all = (w.data && Array.isArray(w.data.bosses)) ? w.data.bosses.filter(b => b && b.hp > 0) : [];
+      if (all.length !== rt.lastBossCount) {
+        rt.lastBossCount = all.length;
+        if (all.length) log('👹 大地图现有大怪 ' + all.length + ' 只(' + all.map(b => 'Lv' + b.lv).join('/') + ')');
+      }
+    }
+    if (st.phase !== 'day' || st.left < 30 || g.arena || g.down) return; // 游戏规定:只能白天、主角没倒下、没在别的战斗里
     if (now - rt.lastFightAt < 45000) return;
     // 世界首领(全区共打一只,奖励极品矿+圣物):存活且今日有次数就优先打它
     if (now - rt.lastWbPoll > 60000 && !(rt.failIds.get('world') && now - rt.failIds.get('world') < 300000)) {
@@ -586,11 +606,6 @@
         }
       } catch (e) { /* 接口抖动忽略,下一轮再查 */ }
     }
-    // 大地图数据保鲜:静默刷新(不弹界面),新刷出来的大怪才能被发现
-    if (now - rt.lastRefresh > 30000) {
-      rt.lastRefresh = now;
-      try { if (typeof w.refresh === 'function') await w.refresh(); } catch (e) {}
-    }
     const bosses = (w.data && Array.isArray(w.data.bosses)) ? w.data.bosses.filter(b => b && b.hp > 0) : [];
     if (!bosses.length) return;
     const rec = Math.min(10, Math.floor((st.shelter.lv || 1) / 4) + 1); // 游戏自己的推荐等级公式
@@ -599,7 +614,10 @@
       const tr = rt.tries.get(b.id); if (tr && tr.n >= 3 && now - tr.t <= 1800000) return false;
       return true;
     });
-    if (!cand.length) return;
+    if (!cand.length) {
+      if (now - rt.lastSkipLog > 300000) { rt.lastSkipLog = now; log('大怪共 ' + bosses.length + ' 只,都在冷却/次数上限内,暂不打'); }
+      return;
+    }
     cand.sort((a, b) => (Math.abs(a.lv - rec) - Math.abs(b.lv - rec)) || (a.lv - b.lv));
     const b = cand[0];
     const tr0 = rt.tries.get(b.id);
@@ -794,7 +812,7 @@
     p.style.cssText = 'position:fixed;left:10px;bottom:10px;z-index:99999;width:308px;background:rgba(12,14,20,.92);color:#e8e6df;border:1px solid #b8860b;border-radius:10px;font:12px/1.5 system-ui,sans-serif;padding:8px 10px;box-shadow:0 4px 18px rgba(0,0,0,.5)';
     p.innerHTML =
       '<div id="scb-head" style="display:flex;justify-content:space-between;align-items:center;cursor:move;user-select:none">' +
-      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.2.1</b>' +
+      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.3</b>' +
       '<span id="scb-fold" style="cursor:pointer;padding:0 6px;color:#ffd75e">—</span></div>' +
       '<div id="scb-body">' +
       '<button id="scb-btn" style="width:100%;margin:6px 0;padding:6px;background:#b8860b;color:#111;border:0;border-radius:6px;font-weight:700;cursor:pointer">▶ 开始自动挖矿</button>' +
@@ -832,7 +850,7 @@
     });
     head.addEventListener('pointerup', () => { drag = null; });
     renderCfgButtons();
-    log('v6.2.1 就绪:进游戏自动开启(点过停止的除外)。');
+    log('v6.3 就绪:进游戏自动开启(点过停止的除外)。');
   }
   const CFG_DEFS = [['attack', '⚔攻击'], ['boss', '👹大怪'], ['forge', '🔨升武器'], ['build', '🏠升老家'], ['hire', '👥招募'], ['miners', '⛏派矿工'], ['repair', '🧱修墙']];
   function renderCfgButtons() {
@@ -894,7 +912,7 @@
         bot.startedAt = Date.now();
         try { localStorage.setItem('scb_auto', '1'); } catch (e) {}
         if (elBtn) elBtn.textContent = '⏹ 停止';
-        log('Bot v6.2.1 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
+        log('Bot v6.3 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
         bot.tickTimer = setInterval(tick, 100);
         decide();
       }

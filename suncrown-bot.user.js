@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Suncrown 自动挖矿 Bot
 // @namespace    suncrown-bot
-// @version      6.1.1
+// @version      6.2.0
 // @description  烈日王城自动采集:实时游戏状态直读(无存档滞后)+A*级城门绕行+自动招矿工/弩手/派矿工/修墙/升级+后台保活
 // @match        https://suncrown.tapegame.org/*
 // @run-at       document-start
@@ -10,6 +10,10 @@
 // @downloadURL  https://raw.githubusercontent.com/Cervantesboss/suncrown-bot/main/suncrown-bot.user.js
 // ==/UserScript==
 /*
+ * v6.2.0(用户拍板):大怪全自动——面板加「👹大怪」开关(默认开)。捕获大地图实例(world),静默刷新大地图数据,
+ * 发现大怪按游戏推荐等级(老家lv/4+1)选等级最接近的一只,立刻调 onBossFight 进场;世界首领走 /world/wboss 接口轮询,
+ * 存活且今日有次数就优先打(奖励极品矿+圣物)。进场后集火 arenaBoss 本体(它一倒战斗立刻结束),主角追打+空格连击;
+ * 攻城演武不接管。同一只大怪 5 分钟内没进场不再试、半小时内打满 3 次先放过,防打不过死循环耽误挖矿。
  * v6.1.1:修攻击假死脉冲的写法——旧写法把空格松开后隔一帧(100ms)才重按,游戏采样不到"按住",等于没攻击;
  * 改成同帧松开+立刻重按(状态保持按住,300ms 最多一次),移动键假死同理。用户实测"攻击开了依然不攻击"就是这个坑。
  * v6.1.0(用户拍板):面板加一排开关按钮(攻击/升武器/升老家/招募/派矿工/修墙,点一下切换,存本地记住);
@@ -32,10 +36,10 @@
  */
 (function () {
   'use strict';
-  const VER = '6.1.1';
+  const VER = '6.2.0';
 
   // ---------- 1. document-start:捕获游戏内部实例(必须赶在游戏初始化前) ----------
-  const REFS = (window.__SCB_REFS__ = window.__SCB_REFS__ || { game: null, hud: null });
+  const REFS = (window.__SCB_REFS__ = window.__SCB_REFS__ || { game: null, hud: null, world: null });
   if (!window.__SCB_HOOK__) {
     window.__SCB_HOOK__ = true;
     const origAssign = Object.assign;
@@ -46,7 +50,7 @@
           if (target.game && typeof target.game === 'object') {
             if (target.stage && target.cfg && !REFS.game) REFS.game = target.game;
             if (typeof target.onTravel === 'function' && typeof target.onClaim === 'function') { REFS.hud = target; REFS.game = target.game; }
-            if (typeof target.onBossFight === 'function' && typeof target.onSiegeFight === 'function') REFS.game = target.game;
+            if (typeof target.onBossFight === 'function' && typeof target.onSiegeFight === 'function') { REFS.world = target; REFS.game = target.game; }
             if (typeof target.flush === 'function' && typeof target.elitesOut === 'function') REFS.game = target.game;
             if (!REFS.game && target.net) REFS.game = target.game;
           }
@@ -115,7 +119,7 @@
     stats: { startInv: null, kills: 0 },
     moKnown: null, fullBarracksKey: null, panel: null, logEl: null, statEl: null,
     startedAt: 0, tickTimer: null, uiTimer: null, lastUiMs: 0,
-    cfg: { attack: true, forge: false, build: true, hire: true, miners: true, repair: true },
+    cfg: { attack: true, boss: true, forge: false, build: true, hire: true, miners: true, repair: true },
     keepAlive: { lastNativeFrame: 0, heartbeatMs: 0, audioOn: false, worker: null }
   };
   try { const savedCfg = JSON.parse(localStorage.getItem('scb_cfg') || 'null'); if (savedCfg) Object.assign(bot.cfg, savedCfg); } catch (e) {}
@@ -546,6 +550,76 @@
     bot.busy = false;
   }
 
+  // ---------- 10.5 大怪全自动(v6.2:大地图大怪+世界首领,检测到立刻进场打) ----------
+  bot.bossRt = { lastScan: 0, lastFightAt: 0, lastRefresh: 0, lastWbPoll: 0, scanBusy: false, failIds: new Map(), tries: new Map(), wasArena: false, dealt: 0 };
+  function worldRef() { const w = REFS.world; return (w && typeof w.onBossFight === 'function') ? w : null; }
+  function maybeBossScan() {
+    const rt = bot.bossRt, now = Date.now();
+    if (rt.scanBusy || now - rt.lastScan < 12000) return;
+    rt.lastScan = now; rt.scanBusy = true;
+    bossScan().catch(() => {}).finally(() => { rt.scanBusy = false; });
+  }
+  async function bossScan() {
+    const g = REFS.game, w = worldRef(), rt = bot.bossRt, st = bot.state;
+    if (!g || !w || !st) return;
+    if (st.phase !== 'day' || st.left < 30 || g.arena || g.down) return; // 游戏规定:只能白天、主角没倒下、没在别的战斗里
+    const now = Date.now();
+    if (now - rt.lastFightAt < 45000) return;
+    // 世界首领(全区共打一只,奖励极品矿+圣物):存活且今日有次数就优先打它
+    if (now - rt.lastWbPoll > 60000 && !(rt.failIds.get('world') && now - rt.failIds.get('world') < 300000)) {
+      rt.lastWbPoll = now;
+      try {
+        let wb = null, left = 0;
+        if (w.net && typeof w.net.api === 'function') { const res = await w.net.api('/world/wboss'); wb = res && res.wboss; left = (res && res.left) || 0; }
+        if (!wb && w.data && w.data.wboss) { wb = w.data.wboss; left = 1; }
+        if (wb && wb.state === 'live' && wb.hp > 0 && left > 0) {
+          const allies = (st.squad || []).filter(u => u && u.t !== 'worker' && (u.hp == null || u.hp > 0)).length;
+          if (st.hero.hp >= (st.maxHp || 100) * 0.7 && allies >= 1) {
+            rt.lastFightAt = now;
+            log('🐉 世界首领存活(血 ' + Math.ceil(wb.hp) + '/' + Math.ceil(wb.max) + '),今日还剩 ' + left + ' 次,自动进场抢极品矿!');
+            await w.onBossFight({ id: 'world', lv: 0, hp: wb.hp, max: wb.max });
+            setTimeout(() => { if (REFS.game && !REFS.game.arena) rt.failIds.set('world', Date.now()); }, 5000);
+            return;
+          }
+        }
+      } catch (e) { /* 接口抖动忽略,下一轮再查 */ }
+    }
+    // 大地图数据保鲜:静默刷新(不弹界面),新刷出来的大怪才能被发现
+    if (now - rt.lastRefresh > 30000) {
+      rt.lastRefresh = now;
+      try { if (typeof w.refresh === 'function') await w.refresh(); } catch (e) {}
+    }
+    const bosses = (w.data && Array.isArray(w.data.bosses)) ? w.data.bosses.filter(b => b && b.hp > 0) : [];
+    if (!bosses.length) return;
+    const rec = Math.min(10, Math.floor((st.shelter.lv || 1) / 4) + 1); // 游戏自己的推荐等级公式
+    const cand = bosses.filter(b => {
+      const f = rt.failIds.get(b.id); if (f && now - f <= 300000) return false;
+      const tr = rt.tries.get(b.id); if (tr && tr.n >= 3 && now - tr.t <= 1800000) return false;
+      return true;
+    });
+    if (!cand.length) return;
+    cand.sort((a, b) => (Math.abs(a.lv - rec) - Math.abs(b.lv - rec)) || (a.lv - b.lv));
+    const b = cand[0];
+    const tr0 = rt.tries.get(b.id);
+    rt.tries.set(b.id, { n: (tr0 && now - tr0.t <= 1800000 ? tr0.n : 0) + 1, t: now });
+    rt.lastFightAt = now;
+    log('👹 发现大怪 Lv' + b.lv + '(血 ' + Math.ceil(b.hp) + '/' + Math.ceil(b.max) + '),自动进场开打!');
+    try { await w.onBossFight(b); } catch (e) { rt.failIds.set(b.id, now); }
+    setTimeout(() => { if (REFS.game && !REFS.game.arena) rt.failIds.set(b.id, Date.now()); }, 5000); // 没进场(被抢/已消失)→这只歇 5 分钟再试
+  }
+  function arenaFight() {
+    const g = REFS.game; if (!g || !g.arena) return;
+    bot.mode = 'arena';
+    const rt = bot.bossRt;
+    rt.wasArena = true;
+    if (typeof g.arena.dealt === 'number') rt.dealt = Math.max(rt.dealt, g.arena.dealt);
+    const enemies = (g.enemies || []).filter(e => e && (e.hp == null || e.hp > 0));
+    const boss = enemies.find(e => e.arenaBoss) || enemies[0]; // 集火大怪本体:它一倒战斗立刻结束(源码 updateArena)
+    if (!boss) { releaseAll(); return; }
+    const r = (g.cfg && g.cfg.enemies && g.cfg.enemies[boss.kind] && g.cfg.enemies[boss.kind].radius) || 1.2;
+    steerTo(boss.x, boss.z, Math.max(1.6, r + 0.9), true);
+  }
+
   // ---------- 11. 主循环(setInterval 100ms;实时位置驱动+按键防失步) ----------
   function steerTo(tx, tz, stopDist, attack) {
     const dx = tx - bot.pos.x, dz = tz - bot.pos.z;
@@ -611,6 +685,23 @@
       if (out === false || (out === null && minersOutDOM() === false)) sendMiners();
       else if (out === true) bot.moKnown = true;
     }
+
+    // v6.2:大怪竞技场进行中→专心打完,盖过一切日常模式;攻城演武不接管,只松键旁观
+    const gNow = bot.live ? REFS.game : null;
+    if (bot.bossRt.wasArena && !(gNow && gNow.arena)) {
+      bot.bossRt.wasArena = false;
+      log('大怪战结束,本场伤害约 ' + Math.round(bot.bossRt.dealt || 0) + ',奖励由游戏自动结算');
+      bot.bossRt.dealt = 0; bot.bossRt.lastFightAt = Date.now();
+      bot.mode = 'idle'; bot.modeT = 0; bot.target = null;
+    }
+    if (gNow && gNow.arena) {
+      if (gNow.arena.kind === 'siege') releaseAll(); else arenaFight();
+      antiDesync(false, gNow.arena.kind !== 'siege');
+      if (nowMs - bot.lastUiMs > 500) { bot.lastUiMs = nowMs; renderPanel(); }
+      return;
+    }
+    // v6.2:大怪全自动检测(节流扫描,异步不阻塞主循环)
+    if (bot.cfg.boss && bot.live && !bot.busy) maybeBossScan();
 
     let wantMove = false, wantAttack = false;
     if (bot.mode === 'go') {
@@ -682,7 +773,7 @@
     p.style.cssText = 'position:fixed;left:10px;bottom:10px;z-index:99999;width:308px;background:rgba(12,14,20,.92);color:#e8e6df;border:1px solid #b8860b;border-radius:10px;font:12px/1.5 system-ui,sans-serif;padding:8px 10px;box-shadow:0 4px 18px rgba(0,0,0,.5)';
     p.innerHTML =
       '<div id="scb-head" style="display:flex;justify-content:space-between;align-items:center;cursor:move;user-select:none">' +
-      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.1.1</b>' +
+      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.2</b>' +
       '<span id="scb-fold" style="cursor:pointer;padding:0 6px;color:#ffd75e">—</span></div>' +
       '<div id="scb-body">' +
       '<button id="scb-btn" style="width:100%;margin:6px 0;padding:6px;background:#b8860b;color:#111;border:0;border-radius:6px;font-weight:700;cursor:pointer">▶ 开始自动挖矿</button>' +
@@ -720,9 +811,9 @@
     });
     head.addEventListener('pointerup', () => { drag = null; });
     renderCfgButtons();
-    log('v6.1.1 就绪:进游戏自动开启(点过停止的除外)。');
+    log('v6.2 就绪:进游戏自动开启(点过停止的除外)。');
   }
-  const CFG_DEFS = [['attack', '⚔攻击'], ['forge', '🔨升武器'], ['build', '🏠升老家'], ['hire', '👥招募'], ['miners', '⛏派矿工'], ['repair', '🧱修墙']];
+  const CFG_DEFS = [['attack', '⚔攻击'], ['boss', '👹大怪'], ['forge', '🔨升武器'], ['build', '🏠升老家'], ['hire', '👥招募'], ['miners', '⛏派矿工'], ['repair', '🧱修墙']];
   function renderCfgButtons() {
     const box = document.getElementById('scb-cfg'); if (!box) return;
     box.innerHTML = '';
@@ -734,6 +825,16 @@
       b.addEventListener('click', () => { bot.cfg[k] = !bot.cfg[k]; saveCfg(); log('开关:' + label + ' → ' + (bot.cfg[k] ? '开' : '关')); });
       box.appendChild(b);
     }
+  }
+  function bossStatTxt() {
+    try {
+      const w = REFS.world, d = w && w.data;
+      if (!d) return '(大地图数据待加载)';
+      const n = (d.bosses || []).filter(b => b && b.hp > 0).length;
+      let s = ' 场上 ' + n + ' 只';
+      if (d.wboss && d.wboss.state === 'live') s += ' · 🐉世界首领存活!';
+      return s;
+    } catch (e) { return ''; }
   }
   function renderPanel() {
     if (!bot.statEl || !bot.state) return;
@@ -750,6 +851,7 @@
       '\n矿工 ' + workers() + '/20 战士 ' + soldiers() + '/4 外派 ' + moTxt + ' 老家 ' + st.shelter.lv + ' 级 兵营 ' + (st.barracks || 0) + ' 级' +
       (st.shelter.lv > 0 ? '\n城墙 ' + Math.round(st.shelter.hp) + (wallMax ? '/' + wallMax : '') : '') +
       '\n模式 ' + bot.mode + (bot.target ? ' 目标 ' + (bot.target.kind === 'home' ? '家' : (KIND_CN[bot.target.kind] || bot.target.kind)) : '') +
+      '\n👹大怪 ' + (bot.cfg.boss ? '自动打·开' : '关') + bossStatTxt() +
       '\n后台保活 心跳' + (bot.keepAlive.heartbeatMs || '?') + 'ms 音频' + (bot.keepAlive.audioOn ? '开' : '关');
   }
 
@@ -771,7 +873,7 @@
         bot.startedAt = Date.now();
         try { localStorage.setItem('scb_auto', '1'); } catch (e) {}
         if (elBtn) elBtn.textContent = '⏹ 停止';
-        log('Bot v6.1.1 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
+        log('Bot v6.2 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
         bot.tickTimer = setInterval(tick, 100);
         decide();
       }

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Suncrown 自动挖矿 Bot
 // @namespace    suncrown-bot
-// @version      6.7.1
+// @version      6.7.2
 // @description  烈日王城自动采集:实时游戏状态直读(无存档滞后)+A*级城门绕行+自动招矿工/弩手/派矿工/修墙/升级+后台保活
 // @match        https://suncrown.tapegame.org/*
 // @run-at       document-start
@@ -10,6 +10,8 @@
 // @downloadURL  https://raw.githubusercontent.com/Cervantesboss/suncrown-bot/main/suncrown-bot.user.js
 // ==/UserScript==
 /*
+ * v6.7.2:招募宝石附加费守卫——源码+实测坐实:招兵除了金币还按招募等级另收宝石(floor(recruitLv/5),当前 6 颗/人,
+ * 先扣绑定)。绑定钻够抵就照常招;不够就跳过不招,免得附加费吃掉可交易钻(观察实证:战士 5→7 时绑定钻两次各 -6)。
  * v6.7.1:修主角白天出不了门的大 bug——decide 在营地内无条件回家务,主角被困家里(实测整轮快照全在 0,2,
  * 产钻全靠矿工+大怪)。改:家务干完(homeStay)就放行出门扫矿;切图开时本图钻石采空则在家等切图,不出去砍树。
  * 另:任务栏「领取」奖励自动领(去雪原任务实测给 81 绑定钻+金币,是升老家的燃料);黄昏(白天剩<15s)不发起大怪进场,免边缘失败。
@@ -58,7 +60,7 @@
  */
 (function () {
   'use strict';
-  const VER = '6.7.1';
+  const VER = '6.7.2';
 
   // ---------- 1. document-start:捕获游戏内部实例(必须赶在游戏初始化前) ----------
   const REFS = (window.__SCB_REFS__ = window.__SCB_REFS__ || { game: null, hud: null, world: null });
@@ -470,6 +472,18 @@
   }
   async function hireUnits() {
     const g = REFS.game;
+    // 招募宝石附加费守卫(v6.7.2):招兵按招募等级另收宝石(floor(recruitLv/5),当前 6/人,先扣绑定);绑定不够抵就整趟不招,免得吃可交易钻
+    if (bot.live && g) {
+      const rl = typeof g.recruitLv === 'number' ? g.recruitLv : 0;
+      const fee = rl >= 11 ? Math.floor(rl / 5) : 0;
+      if (fee > 0) {
+        const bg = boundGems();
+        if (bg !== null && bg < fee) {
+          if (Date.now() - (bot.hireFeeLogAt || 0) > 600000) { bot.hireFeeLogAt = Date.now(); log('招兵要另收 ' + fee + ' 颗宝石附加费/人,绑定钻只剩 ' + bg + ' 不够抵,本趟先不招(免得吃可交易钻)'); }
+          return;
+        }
+      }
+    }
     // 矿工:目标 20
     let guard = 0;
     while (workers() < 20 && guard++ < 22) {
@@ -1018,7 +1032,7 @@
     p.style.cssText = 'position:fixed;left:10px;bottom:10px;z-index:99999;width:308px;background:rgba(12,14,20,.92);color:#e8e6df;border:1px solid #b8860b;border-radius:10px;font:12px/1.5 system-ui,sans-serif;padding:8px 10px;box-shadow:0 4px 18px rgba(0,0,0,.5)';
     p.innerHTML =
       '<div id="scb-head" style="display:flex;justify-content:space-between;align-items:center;cursor:move;user-select:none">' +
-      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.7.1</b>' +
+      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.7.2</b>' +
       '<span id="scb-fold" style="cursor:pointer;padding:0 6px;color:#ffd75e">—</span></div>' +
       '<div id="scb-body">' +
       '<button id="scb-btn" style="width:100%;margin:6px 0;padding:6px;background:#b8860b;color:#111;border:0;border-radius:6px;font-weight:700;cursor:pointer">▶ 开始自动挖矿</button>' +
@@ -1056,7 +1070,7 @@
     });
     head.addEventListener('pointerup', () => { drag = null; });
     renderCfgButtons();
-    log('v6.7.1 就绪:进游戏自动开启(点过停止的除外)。');
+    log('v6.7.2 就绪:进游戏自动开启(点过停止的除外)。');
   }
   const CFG_DEFS = [['attack', '⚔攻击'], ['boss', '👹大怪'], ['cycle', '🗺️切图'], ['forge', '🔨升武器'], ['build', '🏠升老家'], ['hire', '👥招募'], ['miners', '⛏派矿工'], ['repair', '🧱修墙']];
   function renderCfgButtons() {
@@ -1118,7 +1132,7 @@
         bot.startedAt = Date.now();
         try { localStorage.setItem('scb_auto', '1'); } catch (e) {}
         if (elBtn) elBtn.textContent = '⏹ 停止';
-        log('Bot v6.7.1 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
+        log('Bot v6.7.2 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
         bot.tickTimer = setInterval(tick, 100);
         decide();
       }

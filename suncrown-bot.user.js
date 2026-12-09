@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Suncrown 自动挖矿 Bot
 // @namespace    suncrown-bot
-// @version      6.4.0
+// @version      6.5.0
 // @description  烈日王城自动采集:实时游戏状态直读(无存档滞后)+A*级城门绕行+自动招矿工/弩手/派矿工/修墙/升级+后台保活
 // @match        https://suncrown.tapegame.org/*
 // @run-at       document-start
@@ -10,6 +10,8 @@
 // @downloadURL  https://raw.githubusercontent.com/Cervantesboss/suncrown-bot/main/suncrown-bot.user.js
 // ==/UserScript==
 /*
+ * v6.5.0:大怪 1-10 级全打(用户定:都有奖励,不只挑推荐等级那只)——选怪改成先打血最少的清场最快,
+ * 一场打完立刻扫下一只连着打;周期扫描的战后冷却 45 秒→6 秒。
  * v6.4.0:抢怪速度(用户实测:发现大怪必须第一时间点,慢了被抢)——扫描改毫秒级:白天 400ms 轮扫一个扇区(全图约 1.6 秒一圈),
  * 外加每帧(100ms)盯大怪名单,新面孔一出现(游戏实时推送/快扫扫到)立刻进场,不再等 12 秒周期扫描;周期扫描降到 3 秒做补漏。
  * v6.3.0:修"只打世界首领、普通大怪一只不打"——大地图数据按区域给,旧版只刷老家半径 30 那块,别处的大怪根本不进数据。
@@ -43,7 +45,7 @@
  */
 (function () {
   'use strict';
-  const VER = '6.4.0';
+  const VER = '6.5.0';
 
   // ---------- 1. document-start:捕获游戏内部实例(必须赶在游戏初始化前) ----------
   const REFS = (window.__SCB_REFS__ = window.__SCB_REFS__ || { game: null, hud: null, world: null });
@@ -625,7 +627,7 @@
       return true;
     });
     if (!cand.length) return;
-    cand.sort((a, b) => (Math.abs(a.lv - rec) - Math.abs(b.lv - rec)) || (a.lv - b.lv));
+    cand.sort((a, b) => (a.hp - b.hp) || (a.lv - b.lv)); // v6.5:1-10 级全打,先挑血少的打得快
     log('⚡ 新大怪出现,第一时间开打');
     tryEnterBoss(cand[0], rec);
   }
@@ -634,7 +636,7 @@
     if (!g || !w || !st || rt.fightBusy) return;
     const now = Date.now();
     if (st.phase !== 'day' || st.left < 30 || g.arena || g.down) return; // 游戏规定:只能白天、主角没倒下、没在别的战斗里
-    if (now - rt.lastFightAt < 45000) return;
+    if (now - rt.lastFightAt < 6000) return; // v6.5:战后只缓 6 秒,场上还有怪就接着打下一只
     // 世界首领(全区共打一只,奖励极品矿+圣物):存活且今日有次数就优先打它
     if (now - rt.lastWbPoll > 60000 && !(rt.failIds.get('world') && now - rt.failIds.get('world') < 300000)) {
       rt.lastWbPoll = now;
@@ -668,7 +670,7 @@
       if (now - rt.lastSkipLog > 300000) { rt.lastSkipLog = now; log('大怪共 ' + bosses.length + ' 只,都在冷却/次数上限内,暂不打'); }
       return;
     }
-    cand.sort((a, b) => (Math.abs(a.lv - rec) - Math.abs(b.lv - rec)) || (a.lv - b.lv));
+    cand.sort((a, b) => (a.hp - b.hp) || (a.lv - b.lv)); // v6.5:1-10 级全打,先挑血少的清场最快
     await tryEnterBoss(cand[0], rec);
   }
   function arenaFight() {
@@ -775,6 +777,7 @@
       bot.bossRt.wasArena = false;
       log('大怪战结束,本场伤害约 ' + Math.round(bot.bossRt.dealt || 0) + ',奖励由游戏自动结算');
       bot.bossRt.dealt = 0; bot.bossRt.lastFightAt = Date.now();
+      bot.bossRt.lastScan = 0; // v6.5:打完立刻重扫,场上还有怪就连着打下一只
       bot.mode = 'idle'; bot.modeT = 0; bot.target = null;
     }
     if (gNow && gNow.arena) {
@@ -856,7 +859,7 @@
     p.style.cssText = 'position:fixed;left:10px;bottom:10px;z-index:99999;width:308px;background:rgba(12,14,20,.92);color:#e8e6df;border:1px solid #b8860b;border-radius:10px;font:12px/1.5 system-ui,sans-serif;padding:8px 10px;box-shadow:0 4px 18px rgba(0,0,0,.5)';
     p.innerHTML =
       '<div id="scb-head" style="display:flex;justify-content:space-between;align-items:center;cursor:move;user-select:none">' +
-      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.4</b>' +
+      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.5</b>' +
       '<span id="scb-fold" style="cursor:pointer;padding:0 6px;color:#ffd75e">—</span></div>' +
       '<div id="scb-body">' +
       '<button id="scb-btn" style="width:100%;margin:6px 0;padding:6px;background:#b8860b;color:#111;border:0;border-radius:6px;font-weight:700;cursor:pointer">▶ 开始自动挖矿</button>' +
@@ -894,7 +897,7 @@
     });
     head.addEventListener('pointerup', () => { drag = null; });
     renderCfgButtons();
-    log('v6.4 就绪:进游戏自动开启(点过停止的除外)。');
+    log('v6.5 就绪:进游戏自动开启(点过停止的除外)。');
   }
   const CFG_DEFS = [['attack', '⚔攻击'], ['boss', '👹大怪'], ['forge', '🔨升武器'], ['build', '🏠升老家'], ['hire', '👥招募'], ['miners', '⛏派矿工'], ['repair', '🧱修墙']];
   function renderCfgButtons() {
@@ -956,7 +959,7 @@
         bot.startedAt = Date.now();
         try { localStorage.setItem('scb_auto', '1'); } catch (e) {}
         if (elBtn) elBtn.textContent = '⏹ 停止';
-        log('Bot v6.4 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
+        log('Bot v6.5 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
         bot.tickTimer = setInterval(tick, 100);
         decide();
       }

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Suncrown 自动挖矿 Bot
 // @namespace    suncrown-bot
-// @version      6.8.4
+// @version      6.9.0
 // @description  烈日王城自动采集:实时游戏状态直读(无存档滞后)+A*级城门绕行+自动招矿工/弩手/派矿工/修墙/升级+后台保活
 // @match        https://suncrown.tapegame.org/*
 // @run-at       document-start
@@ -10,6 +10,9 @@
 // @downloadURL  https://raw.githubusercontent.com/Cervantesboss/suncrown-bot/main/suncrown-bot.user.js
 // ==/UserScript==
 /*
+ * v6.9.0:卖钻改版(用户 2026-12-09 23:38 口径):在架保持 3 单(原 2 单);加改价机制——巡检时已满 3 单,
+ * 把自己最高价的那单下架(POST /market/cancel,与游戏下架按钮同一接口),按当前全服最低价重新挂 100 颗;
+ * 自己最高价已不高于全服最低价时不动。下架授权只限此机制内自己的 USDT 钻石单。
  * v6.8.4:修正 v6.8.3 的漏改——6.8.3 只改了日志文案,定价代码仍取第二低(pool[1]);本版代码真正改按最低价(pool[0],与最低价同价)。
  * v6.8.3:卖钻定价改口径(用户 2026-12-09 23:22 拍板):直接按全服当前最低单价挂,不再取第二低。
  * v6.8.2:卖钻通道就绪重试——实测启动瞬间市场/大地图实例都还没构造完(游戏 init 在 Bot 启动后才建完),
@@ -69,7 +72,7 @@
  */
 (function () {
   'use strict';
-  const VER = '6.8.4';
+  const VER = '6.9.0';
 
   // ---------- 1. document-start:捕获游戏内部实例(必须赶在游戏初始化前) ----------
   const REFS = (window.__SCB_REFS__ = window.__SCB_REFS__ || { game: null, hud: null, world: null, market: null });
@@ -836,7 +839,8 @@
       if (now - rt.lastBadLog > 600000) { rt.lastBadLog = now; log('切图去' + NAMES[target] + '被游戏拒绝(可能主线任务没到),10 分钟内不试这张'); }
     }
   }
-  // ---------- 10.7 自动卖钻(v6.8,用户授权:100 颗一单、USDT、最低单价同价、在架保持 2 单、10 分钟一轮) ----------
+  // ---------- 10.7 自动卖钻(v6.8 起,用户授权:100 颗一单、USDT、最低单价同价、在架保持 3 单、10 分钟一轮;
+  // v6.9 起加改价机制:满 3 单时下架自己最高价单、按当前最低价重挂,下架只限此机制内自己的钻石单) ----------
   bot.mktRt = { lastCheck: 0, busy: false, noModuleLogAt: 0 };
   function tradableNow(mk) {
     const g = REFS.game; if (!g) return 0;
@@ -880,8 +884,7 @@
       const active = myListings.filter(l => !/cancel|expired|sold|done|filled/i.test(String(l.status || '')));
       const myIds = new Set(myListings.map(l => l.id));
       const tradable = tradableNow(mk);
-      if (active.length >= 2) { log('💰 市场巡检:USDT 钻石单已在架 ' + active.length + ' 单,不挂新单(可交易钻 ' + tradable + ')'); return; }
-      if (tradable < 100) { log('💰 市场巡检:在架 ' + active.length + ' 单,可交易钻 ' + tradable + ' 不足 100,本轮不挂'); return; }
+      if (active.length < 3 && tradable < 100) { log('💰 市场巡检:在架 ' + active.length + ' 单,可交易钻 ' + tradable + ' 不足 100,本轮不挂'); return; }
       // 全服在售单:翻页拉全,按每颗单价(USDT 美分)排序,排除自己的单
       const pool = [];
       for (let page = 0; page < 5; page++) {
@@ -896,7 +899,23 @@
       const ref = pool[0]; // 全服当前最低单价(用户口径:与最低价同价即可)
       const unitCents = ref.price / ref.qty;
       const price = Math.max(1, Math.round(unitCents * 100)); // 100 颗的总价(美分)
-      let need = 2 - active.length, made = 0;
+      if (active.length >= 3) {
+        // 改价机制(用户 2026-12-09 23:38 口径):在架满 3 单时,把自己最高价的那单下架、按当前最低价重挂;最高价已不高于全服最低价就不动
+        const top = [...active].sort((a, b) => (b.price / b.qty) - (a.price / a.qty))[0];
+        const topUnit = top.price / top.qty;
+        if (!(topUnit > unitCents + 1e-9)) { log('💰 市场巡检:在架 ' + active.length + ' 单,最高单价已不高于全服最低价,不改价(可交易钻 ' + tradable + ')'); return; }
+        await api('/market/cancel', { method: 'POST', body: { id: top.id } });
+        await changedFn();
+        log('💰 改价:已下架自己最高价的单(单价 ' + (topUnit / 100).toFixed(4) + ' USDT/颗)');
+        await sleep(1500); // 等下架的钻退回库存再重挂
+        if (tradableNow(mk) < 100) { log('💰 改价:可交易钻不足 100,新单下一轮补上'); return; }
+        await flushFn();
+        await api('/market/list', { method: 'POST', body: { kind: 'gem', token: 'USDT', price: price, qty: 100 } });
+        await changedFn();
+        log('💰 改价完成:按全服最低单价 ' + (unitCents / 100).toFixed(4) + ' USDT/颗重新挂出 100 颗(总价 ' + (price / 100).toFixed(2) + ' USDT)');
+        return;
+      }
+      let need = 3 - active.length, made = 0;
       while (need > 0) {
         if (tradableNow(mk) < 100) break;
         await flushFn();
@@ -1117,7 +1136,7 @@
     p.style.cssText = 'position:fixed;left:10px;bottom:10px;z-index:99999;width:308px;background:rgba(12,14,20,.92);color:#e8e6df;border:1px solid #b8860b;border-radius:10px;font:12px/1.5 system-ui,sans-serif;padding:8px 10px;box-shadow:0 4px 18px rgba(0,0,0,.5)';
     p.innerHTML =
       '<div id="scb-head" style="display:flex;justify-content:space-between;align-items:center;cursor:move;user-select:none">' +
-      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.8.4</b>' +
+      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.9</b>' +
       '<span id="scb-fold" style="cursor:pointer;padding:0 6px;color:#ffd75e">—</span></div>' +
       '<div id="scb-body">' +
       '<button id="scb-btn" style="width:100%;margin:6px 0;padding:6px;background:#b8860b;color:#111;border:0;border-radius:6px;font-weight:700;cursor:pointer">▶ 开始自动挖矿</button>' +
@@ -1155,7 +1174,7 @@
     });
     head.addEventListener('pointerup', () => { drag = null; });
     renderCfgButtons();
-    log('v6.8.4 就绪:进游戏自动开启(点过停止的除外)。');
+    log('v6.9 就绪:进游戏自动开启(点过停止的除外)。');
   }
   const CFG_DEFS = [['attack', '⚔攻击'], ['boss', '👹大怪'], ['cycle', '🗺️切图'], ['sell', '💰卖钻'], ['forge', '🔨升武器'], ['build', '🏠升老家'], ['hire', '👥招募'], ['miners', '⛏派矿工'], ['repair', '🧱修墙']];
   function renderCfgButtons() {
@@ -1217,7 +1236,7 @@
         bot.startedAt = Date.now();
         try { localStorage.setItem('scb_auto', '1'); } catch (e) {}
         if (elBtn) elBtn.textContent = '⏹ 停止';
-        log('Bot v6.8.4 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
+        log('Bot v6.9 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
         bot.tickTimer = setInterval(tick, 100);
         decide();
       }

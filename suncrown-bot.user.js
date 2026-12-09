@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Suncrown 自动挖矿 Bot
 // @namespace    suncrown-bot
-// @version      6.9.1
+// @version      6.10.0
 // @description  烈日王城自动采集:实时游戏状态直读(无存档滞后)+A*级城门绕行+自动招矿工/弩手/派矿工/修墙/升级+后台保活
 // @match        https://suncrown.tapegame.org/*
 // @run-at       document-start
@@ -10,6 +10,10 @@
 // @downloadURL  https://raw.githubusercontent.com/Cervantesboss/suncrown-bot/main/suncrown-bot.user.js
 // ==/UserScript==
 /*
+ * v6.10.0:顺路开箱+自动当前目标任务(用户 2026-12-10 口径):(1)📦开箱——去钻石矿路上宝箱/木箱在 8 格内就顺手敲掉,
+ * 宝箱优先(40% 出武器,木箱 14%),不绕远路;(2)🎯任务——每 5 秒读左上角任务栏(button.h-quest),做完(done)点它自动领奖,
+ * 目标按关键词分流:升武器/升老家/升军营复用家务(但尊重对应开关,开关关着就不升只打日志)、活过夜晚被动完成、
+ * 大地图/攻城占点不接管只打日志、采集打怪类日常行为已覆盖。每日任务暂不在任务栏里,不含在这版。
  * v6.9.1:切图改口径(用户 2026-12-10 口径):只在已解锁的最高两章之间对切(当前老家 36 级=城池/雪原,解锁新章后自动上移)。
  * v6.9.0:卖钻改版(用户 2026-12-09 23:38 口径):在架保持 3 单(原 2 单);加改价机制——巡检时已满 3 单,
  * 把自己最高价的那单下架(POST /market/cancel,与游戏下架按钮同一接口),按当前全服最低价重新挂 100 颗;
@@ -73,7 +77,7 @@
  */
 (function () {
   'use strict';
-  const VER = '6.9.1';
+  const VER = '6.10.0';
 
   // ---------- 1. document-start:捕获游戏内部实例(必须赶在游戏初始化前) ----------
   const REFS = (window.__SCB_REFS__ = window.__SCB_REFS__ || { game: null, hud: null, world: null, market: null });
@@ -156,7 +160,7 @@
     stats: { startInv: null, kills: 0 },
     moKnown: null, fullBarracksKey: null, panel: null, logEl: null, statEl: null,
     startedAt: 0, tickTimer: null, uiTimer: null, lastUiMs: 0,
-    cfg: { attack: true, boss: true, cycle: true, sell: true, forge: false, build: true, hire: true, miners: true, repair: true },
+    cfg: { attack: true, boss: true, cycle: true, crate: true, quest: true, sell: true, forge: false, build: true, hire: true, miners: true, repair: true },
     keepAlive: { lastNativeFrame: 0, heartbeatMs: 0, audioOn: false, worker: null }
   };
   try { const savedCfg = JSON.parse(localStorage.getItem('scb_cfg') || 'null'); if (savedCfg) Object.assign(bot.cfg, savedCfg); } catch (e) {}
@@ -373,6 +377,11 @@
     if (food >= 15) {
       const gems = alive.filter(n => n.kind === 'gem');
       if (gems.length) {
+        // v6.10 顺路开箱:宝箱/木箱就在脚边(8 格内)先顺手敲掉,不绕远路;宝箱优先(40% 出武器,木箱 14%)
+        if (bot.cfg.crate) {
+          const boxes = alive.filter(n => (n.kind === 'chest' || n.kind === 'crate') && Math.hypot(n.x - bot.pos.x, n.z - bot.pos.z) <= 8);
+          if (boxes.length) { boxes.sort((a, b) => ((a.kind === 'chest' ? 0 : 1) - (b.kind === 'chest' ? 0 : 1)) || (Math.hypot(a.x - bot.pos.x, a.z - bot.pos.z) - Math.hypot(b.x - bot.pos.x, b.z - bot.pos.z))); return boxes[0]; }
+        }
         gems.sort((a, b) => Math.hypot(a.x - bot.pos.x, a.z - bot.pos.z) - Math.hypot(b.x - bot.pos.x, b.z - bot.pos.z));
         return gems[0];
       }
@@ -982,6 +991,40 @@
   }
 
   // ---------- 11. 主循环(setInterval 100ms;实时位置驱动+按键防失步) ----------
+  // ---------- 10.8 自动当前目标任务(v6.10:读左上角任务栏 button.h-quest,做完自动领;目标按类型分流到已有行为) ----------
+  bot.questRt = { lastCheck: 0, lastTitle: '', lastClaimAt: 0, lastSkipLog: 0, skipKey: '' };
+  function questStep() {
+    if (!bot.cfg.quest) return;
+    const rt = bot.questRt, now = Date.now();
+    if (now - rt.lastCheck < 5000) return;
+    rt.lastCheck = now;
+    const box = document.querySelector('button.h-quest');
+    if (!box) return;
+    const title = ((box.querySelector('b') || {}).textContent || '').trim();
+    const desc = ((box.querySelector('.h-qdesc') || {}).textContent || '').trim();
+    const prog = ((box.querySelector('.h-qbar em') || {}).textContent || '').trim();
+    const done = box.classList.contains('done');
+    if (done) { // 游戏自己的领取条件就是 done:点任务栏=调 onClaim 领奖;没 done 时点它会打开任务弹窗,所以只在 done 时点
+      if (now - rt.lastClaimAt > 10000) { rt.lastClaimAt = now; try { box.click(); log('🎯 任务完成,已领取:' + (title || '主线任务')); } catch (e) {} }
+      return;
+    }
+    if (title && title !== rt.lastTitle) { rt.lastTitle = title; log('🎯 当前任务:' + title + (prog ? '(' + prog + ')' : '')); }
+    const text = title + ' ' + desc;
+    let kind = '';
+    if (/武器/.test(text)) kind = 'forge';
+    else if (/老家/.test(text)) kind = 'build';
+    else if (/兵营|军营/.test(text)) kind = 'barracks';
+    else if (/据点|攻城|世界|大地图/.test(text)) kind = 'world';
+    else if (/夜|活过|度过/.test(text)) kind = 'night';
+    if (!kind) return; // 采集/打怪/招募/攒资源类:Bot 日常挖矿打怪已覆盖,无需特别处理
+    if (kind === rt.skipKey && now - rt.lastSkipLog < 600000) return;
+    rt.skipKey = kind; rt.lastSkipLog = now;
+    if (kind === 'forge') log('🎯 任务要升武器:' + (bot.cfg.forge ? '升武器开关开着,家务会顺手升' : '升武器开关关着,暂不自动升(开开关后家务会升)'));
+    else if (kind === 'build') log('🎯 任务要升老家:' + (bot.cfg.build ? '升老家开关开着,家务会升' : '升老家开关关着,暂不自动升'));
+    else if (kind === 'barracks') log('🎯 任务要升军营:满员时家务会自动升军营');
+    else if (kind === 'world') log('🎯 任务要去大地图/攻城占点:攻城玩法 Bot 不接管,跳过');
+    else if (kind === 'night') log('🎯 任务要活过夜晚:正常过夜即可,Bot 夜里会守家');
+  }
   function steerTo(tx, tz, stopDist, attack) {
     const dx = tx - bot.pos.x, dz = tz - bot.pos.z;
     const dist = Math.hypot(dx, dz);
@@ -1048,7 +1091,7 @@
     }
 
     // v6.2.1:大怪结算弹窗自动关(节流扫 DOM,手动打的也一并关)
-    if (nowMs - bot.bossRt.lastPopupScan > 800) { bot.bossRt.lastPopupScan = nowMs; dismissArenaResult(); claimQuestReward(); }
+    if (nowMs - bot.bossRt.lastPopupScan > 800) { bot.bossRt.lastPopupScan = nowMs; dismissArenaResult(); claimQuestReward(); questStep(); }
     // v6.2:大怪竞技场进行中→专心打完,盖过一切日常模式;攻城演武不接管,只松键旁观
     const gNow = bot.live ? REFS.game : null;
     if (bot.bossRt.wasArena && !(gNow && gNow.arena)) {
@@ -1139,7 +1182,7 @@
     p.style.cssText = 'position:fixed;left:10px;bottom:10px;z-index:99999;width:308px;background:rgba(12,14,20,.92);color:#e8e6df;border:1px solid #b8860b;border-radius:10px;font:12px/1.5 system-ui,sans-serif;padding:8px 10px;box-shadow:0 4px 18px rgba(0,0,0,.5)';
     p.innerHTML =
       '<div id="scb-head" style="display:flex;justify-content:space-between;align-items:center;cursor:move;user-select:none">' +
-      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.9.1</b>' +
+      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.10</b>' +
       '<span id="scb-fold" style="cursor:pointer;padding:0 6px;color:#ffd75e">—</span></div>' +
       '<div id="scb-body">' +
       '<button id="scb-btn" style="width:100%;margin:6px 0;padding:6px;background:#b8860b;color:#111;border:0;border-radius:6px;font-weight:700;cursor:pointer">▶ 开始自动挖矿</button>' +
@@ -1177,9 +1220,9 @@
     });
     head.addEventListener('pointerup', () => { drag = null; });
     renderCfgButtons();
-    log('v6.9.1 就绪:进游戏自动开启(点过停止的除外)。');
+    log('v6.10 就绪:进游戏自动开启(点过停止的除外)。');
   }
-  const CFG_DEFS = [['attack', '⚔攻击'], ['boss', '👹大怪'], ['cycle', '🗺️切图'], ['sell', '💰卖钻'], ['forge', '🔨升武器'], ['build', '🏠升老家'], ['hire', '👥招募'], ['miners', '⛏派矿工'], ['repair', '🧱修墙']];
+  const CFG_DEFS = [['attack', '⚔攻击'], ['boss', '👹大怪'], ['cycle', '🗺️切图'], ['crate', '📦开箱'], ['quest', '🎯任务'], ['sell', '💰卖钻'], ['forge', '🔨升武器'], ['build', '🏠升老家'], ['hire', '👥招募'], ['miners', '⛏派矿工'], ['repair', '🧱修墙']];
   function renderCfgButtons() {
     const box = document.getElementById('scb-cfg'); if (!box) return;
     box.innerHTML = '';
@@ -1239,7 +1282,7 @@
         bot.startedAt = Date.now();
         try { localStorage.setItem('scb_auto', '1'); } catch (e) {}
         if (elBtn) elBtn.textContent = '⏹ 停止';
-        log('Bot v6.9.1 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
+        log('Bot v6.10 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
         bot.tickTimer = setInterval(tick, 100);
         decide();
       }

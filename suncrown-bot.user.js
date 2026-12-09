@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Suncrown 自动挖矿 Bot
 // @namespace    suncrown-bot
-// @version      6.7.0
+// @version      6.7.1
 // @description  烈日王城自动采集:实时游戏状态直读(无存档滞后)+A*级城门绕行+自动招矿工/弩手/派矿工/修墙/升级+后台保活
 // @match        https://suncrown.tapegame.org/*
 // @run-at       document-start
@@ -10,6 +10,9 @@
 // @downloadURL  https://raw.githubusercontent.com/Cervantesboss/suncrown-bot/main/suncrown-bot.user.js
 // ==/UserScript==
 /*
+ * v6.7.1:修主角白天出不了门的大 bug——decide 在营地内无条件回家务,主角被困家里(实测整轮快照全在 0,2,
+ * 产钻全靠矿工+大怪)。改:家务干完(homeStay)就放行出门扫矿;切图开时本图钻石采空则在家等切图,不出去砍树。
+ * 另:任务栏「领取」奖励自动领(去雪原任务实测给 81 绑定钻+金币,是升老家的燃料);黄昏(白天剩<15s)不发起大怪进场,免边缘失败。
  * v6.7.0:切图循环(用户拍板实测):切图零成本无冷却、一落地全图资源点刷新=每图 7 个钻石矿重置。
  * 主角白天扫完本图钻石矿→回营→切到另一张已解锁图→再扫,两张最高的图对切;大怪/世界首领优先(进场传送不冲突),
  * 落地自动重派矿工、清黑名单(节点 id 跨图重号);面板加「🗺️切图」开关(默认开)。注意:章节倍率 mul 不作用于钻石,切图赚的是刷新不是倍率。
@@ -55,7 +58,7 @@
  */
 (function () {
   'use strict';
-  const VER = '6.7.0';
+  const VER = '6.7.1';
 
   // ---------- 1. document-start:捕获游戏内部实例(必须赶在游戏初始化前) ----------
   const REFS = (window.__SCB_REFS__ = window.__SCB_REFS__ || { game: null, hud: null, world: null });
@@ -378,7 +381,11 @@
     }
     const needHome = st.phase === 'night' || (st.phase === 'day' && st.left < homeEta() + 12) || st.hero.hp < 28;
     if (needHome) { goHome(st.phase === 'night' ? '天黑回家' : '提前回家'); return; }
-    if (Math.hypot(bot.pos.x, bot.pos.z) < CAMP_R && st.phase === 'day') { bot.mode = 'home'; bot.modeT = 0; homeChores(); return; }
+    if (Math.hypot(bot.pos.x, bot.pos.z) < CAMP_R && st.phase === 'day') {
+      // 在营地:家务还没干完先干家务;干完必须放行出门(v6.7.1 修复:旧写法无条件回家务,主角白天被困家里)
+      if (!bot.homeStay) { bot.mode = 'home'; bot.modeT = 0; homeChores(); return; }
+      if (bot.cfg.cycle && !bot.nodes.some(n => n.kind === 'gem' && n.alive !== false && !(bot.blacklist.get(n.id) > Date.now()))) { bot.mode = 'home'; bot.modeT = 0; return; } // 本图钻石采空:在家等 cycleStep 切图,不出去砍树挖石
+    }
     // v6.7 切图循环:本图钻石矿采空了就回营切图(而不是去砍树挖石头耗时间)
     if (bot.cfg.cycle && st.phase === 'day' && Math.hypot(bot.pos.x, bot.pos.z) >= CAMP_R) {
       const gemAlive = bot.nodes.some(n => n.kind === 'gem' && n.alive !== false && !(bot.blacklist.get(n.id) > Date.now()));
@@ -645,6 +652,7 @@
   async function tryEnterBoss(b, rec) {
     const w = worldRef(), rt = bot.bossRt;
     if (!w || rt.fightBusy) return;
+    if (bot.state && bot.state.phase === 'day' && bot.state.left < 15) return; // 黄昏将至:竞技场只许白天,边缘进场必失败还白拉黑
     rt.fightBusy = true;
     try {
       const prev = rt.tries.get(b.id);
@@ -720,6 +728,7 @@
   async function tryEnterWorldBoss(wb, left) {
     const w = worldRef(), rt = bot.bossRt;
     if (!w || rt.fightBusy) return;
+    if (bot.state && bot.state.phase === 'day' && bot.state.left < 15) return; // 同上,黄昏不进场
     rt.fightBusy = true;
     try {
       log('🐉 世界首领存活(血 ' + Math.ceil(wb.hp) + '/' + Math.ceil(wb.max) + '),今日还剩 ' + left + ' 次,立刻进场抢极品矿!');
@@ -833,6 +842,24 @@
       log('已自动关掉大怪结算画面');
     } catch (e) { /* DOM 抖动忽略 */ }
   }
+  // 任务栏「领取」:奖励点了才到账(实测去雪原任务给 81 绑定钻+5615 金,是升老家的燃料)——自动领,只点屏幕上半部的短「领取」按钮
+  function claimQuestReward() {
+    const rt = bot.bossRt;
+    if (Date.now() - (rt.lastClaimAt || 0) < 5000) return;
+    try {
+      const els = document.querySelectorAll('button, [role="button"], a, div, span');
+      let best = null;
+      for (const el of els) {
+        if (el.closest && el.closest('#scb-panel')) continue;
+        const t = (el.textContent || '').trim();
+        if (!/^领取/.test(t) || t.length > 24) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width === 0 || r.height === 0 || r.top > innerHeight * 0.5) continue;
+        if (!best || r.width * r.height < best.area) best = { el, area: r.width * r.height };
+      }
+      if (best) { rt.lastClaimAt = Date.now(); best.el.click(); log('🎁 已自动领奖励(任务栏「领取」)'); }
+    } catch (e) { /* DOM 抖动忽略 */ }
+  }
 
   // ---------- 11. 主循环(setInterval 100ms;实时位置驱动+按键防失步) ----------
   function steerTo(tx, tz, stopDist, attack) {
@@ -901,7 +928,7 @@
     }
 
     // v6.2.1:大怪结算弹窗自动关(节流扫 DOM,手动打的也一并关)
-    if (nowMs - bot.bossRt.lastPopupScan > 800) { bot.bossRt.lastPopupScan = nowMs; dismissArenaResult(); }
+    if (nowMs - bot.bossRt.lastPopupScan > 800) { bot.bossRt.lastPopupScan = nowMs; dismissArenaResult(); claimQuestReward(); }
     // v6.2:大怪竞技场进行中→专心打完,盖过一切日常模式;攻城演武不接管,只松键旁观
     const gNow = bot.live ? REFS.game : null;
     if (bot.bossRt.wasArena && !(gNow && gNow.arena)) {
@@ -991,7 +1018,7 @@
     p.style.cssText = 'position:fixed;left:10px;bottom:10px;z-index:99999;width:308px;background:rgba(12,14,20,.92);color:#e8e6df;border:1px solid #b8860b;border-radius:10px;font:12px/1.5 system-ui,sans-serif;padding:8px 10px;box-shadow:0 4px 18px rgba(0,0,0,.5)';
     p.innerHTML =
       '<div id="scb-head" style="display:flex;justify-content:space-between;align-items:center;cursor:move;user-select:none">' +
-      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.7</b>' +
+      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.7.1</b>' +
       '<span id="scb-fold" style="cursor:pointer;padding:0 6px;color:#ffd75e">—</span></div>' +
       '<div id="scb-body">' +
       '<button id="scb-btn" style="width:100%;margin:6px 0;padding:6px;background:#b8860b;color:#111;border:0;border-radius:6px;font-weight:700;cursor:pointer">▶ 开始自动挖矿</button>' +
@@ -1029,7 +1056,7 @@
     });
     head.addEventListener('pointerup', () => { drag = null; });
     renderCfgButtons();
-    log('v6.7 就绪:进游戏自动开启(点过停止的除外)。');
+    log('v6.7.1 就绪:进游戏自动开启(点过停止的除外)。');
   }
   const CFG_DEFS = [['attack', '⚔攻击'], ['boss', '👹大怪'], ['cycle', '🗺️切图'], ['forge', '🔨升武器'], ['build', '🏠升老家'], ['hire', '👥招募'], ['miners', '⛏派矿工'], ['repair', '🧱修墙']];
   function renderCfgButtons() {
@@ -1091,7 +1118,7 @@
         bot.startedAt = Date.now();
         try { localStorage.setItem('scb_auto', '1'); } catch (e) {}
         if (elBtn) elBtn.textContent = '⏹ 停止';
-        log('Bot v6.7 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
+        log('Bot v6.7.1 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
         bot.tickTimer = setInterval(tick, 100);
         decide();
       }

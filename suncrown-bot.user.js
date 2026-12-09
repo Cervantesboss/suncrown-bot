@@ -84,7 +84,7 @@
  */
 (function () {
   'use strict';
-  const VER = '6.10.2';
+  const VER = '6.10.3';
 
   // ---------- 1. document-start:捕获游戏内部实例(必须赶在游戏初始化前) ----------
   const REFS = (window.__SCB_REFS__ = window.__SCB_REFS__ || { game: null, hud: null, world: null, market: null });
@@ -1307,7 +1307,7 @@
     p.style.cssText = 'position:fixed;left:10px;bottom:10px;z-index:99999;width:308px;background:rgba(12,14,20,.92);color:#e8e6df;border:1px solid #b8860b;border-radius:10px;font:12px/1.5 system-ui,sans-serif;padding:8px 10px;box-shadow:0 4px 18px rgba(0,0,0,.5)';
     p.innerHTML =
       '<div id="scb-head" style="display:flex;justify-content:space-between;align-items:center;cursor:move;user-select:none">' +
-      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.10.2</b>' +
+      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.10.3</b>' +
       '<span id="scb-fold" style="cursor:pointer;padding:0 6px;color:#ffd75e">—</span></div>' +
       '<div id="scb-body">' +
       '<button id="scb-btn" style="width:100%;margin:6px 0;padding:6px;background:#b8860b;color:#111;border:0;border-radius:6px;font-weight:700;cursor:pointer">▶ 开始自动挖矿</button>' +
@@ -1345,7 +1345,7 @@
     });
     head.addEventListener('pointerup', () => { drag = null; });
     renderCfgButtons();
-    log('v6.10.2 就绪:进游戏自动开启(点过停止的除外)。');
+    log('v6.10.3 就绪:进游戏自动开启(点过停止的除外)。');
   }
   const CFG_DEFS = [['attack', '⚔攻击'], ['boss', '👹大怪'], ['cycle', '🗺️切图'], ['crate', '📦开箱'], ['quest', '🎯任务'], ['sell', '💰卖钻'], ['relic', '🔮圣物'], ['forge', '🔨升武器'], ['build', '🏠升老家'], ['hire', '👥招募'], ['miners', '⛏派矿工'], ['repair', '🧱修墙']];
   function renderCfgButtons() {
@@ -1407,7 +1407,7 @@
         bot.startedAt = Date.now();
         try { localStorage.setItem('scb_auto', '1'); } catch (e) {}
         if (elBtn) elBtn.textContent = '⏹ 停止';
-        log('Bot v6.10.2 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
+        log('Bot v6.10.3 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
         bot.tickTimer = setInterval(tick, 100);
         decide();
       }

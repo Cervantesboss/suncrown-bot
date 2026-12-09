@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Suncrown 自动挖矿 Bot
 // @namespace    suncrown-bot
-// @version      6.8.0
+// @version      6.8.1
 // @description  烈日王城自动采集:实时游戏状态直读(无存档滞后)+A*级城门绕行+自动招矿工/弩手/派矿工/修墙/升级+后台保活
 // @match        https://suncrown.tapegame.org/*
 // @run-at       document-start
@@ -10,6 +10,8 @@
 // @downloadURL  https://raw.githubusercontent.com/Cervantesboss/suncrown-bot/main/suncrown-bot.user.js
 // ==/UserScript==
 /*
+ * v6.8.1:卖钻通道兜底——实测市场模块要打开过市场面板才构造,没打开时改借大地图的 net 直连(全游戏共用一个网络层,
+ * 接口/参数与市场面板完全一致),flush 用游戏存档保存代替、bound 用 g.gemBound;市场模块在时仍优先用模块自己的通道。
  * v6.8.0:自动卖钻(用户 2026-12-09 明确授权,参数照用户口径):每 10 分钟巡检市场——只卖可交易钻、100 颗一单、
  * USDT 计价、单价取全服在售 USDT 钻石单的第二低单价(排除自己的单)、在架不足 2 单才补齐到 2 单。走游戏市场模块
  * 自己的 net/flush/onChanged(与手动挂单同一条路);只挂单,不买、不下架、不领钱、不提现。面板加「💰卖钻」开关(默认开)。
@@ -63,7 +65,7 @@
  */
 (function () {
   'use strict';
-  const VER = '6.8.0';
+  const VER = '6.8.1';
 
   // ---------- 1. document-start:捕获游戏内部实例(必须赶在游戏初始化前) ----------
   const REFS = (window.__SCB_REFS__ = window.__SCB_REFS__ || { game: null, hud: null, world: null, market: null });
@@ -848,11 +850,24 @@
     if (g.arena) return; // 竞技场里不折腾,出来再查(不占本轮名额)
     rt.lastCheck = Date.now(); rt.busy = true;
     try {
-      if (!mk || !mk.net || typeof mk.net.api !== 'function') {
-        if (Date.now() - rt.noModuleLogAt > 1800000) { rt.noModuleLogAt = Date.now(); log('💰 卖钻:市场模块还没加载,请先手动打开一次游戏里的市场面板,之后每 10 分钟自动挂单'); }
+      // 通道:优先市场模块自己的(打开过市场面板才有);没有就借大地图的 net 直连(同一个网络层,接口一致)
+      let api = null, flushFn = async () => {}, changedFn = async () => {};
+      if (mk && mk.net && typeof mk.net.api === 'function') {
+        api = mk.net.api.bind(mk.net);
+        flushFn = async () => { try { await mk.flush(); } catch (e) {} };
+        changedFn = async () => { try { await mk.onChanged(); } catch (e) {} };
+      } else {
+        const net = (REFS.world && REFS.world.net) || (REFS.hud && REFS.hud.net) || null;
+        if (net && typeof net.api === 'function') {
+          api = net.api.bind(net);
+          flushFn = async () => { try { if (typeof net.flush === 'function' && g.save) await net.flush(g.save()); } catch (e) {} };
+          if (Date.now() - rt.noModuleLogAt > 1800000) { rt.noModuleLogAt = Date.now(); log('💰 卖钻:市场面板没打开过,改走直连通道挂单'); }
+        }
+      }
+      if (!api) {
+        if (Date.now() - rt.noModuleLogAt > 1800000) { rt.noModuleLogAt = Date.now(); log('💰 卖钻:市场通道不可用(模块未加载且无网络层),本轮跳过'); }
         return;
       }
-      const api = mk.net.api.bind(mk.net);
       let mine = null;
       try { mine = await api('/market/mine?lang=zh'); } catch (e) {}
       if (!mine) { log('💰 卖钻:查我的挂单失败,本轮跳过'); return; }
@@ -879,9 +894,9 @@
       let need = 2 - active.length, made = 0;
       while (need > 0) {
         if (tradableNow(mk) < 100) break;
-        try { await mk.flush(); } catch (e) {}
+        await flushFn();
         await api('/market/list', { method: 'POST', body: { kind: 'gem', token: 'USDT', price: price, qty: 100 } });
-        try { await mk.onChanged(); } catch (e) {}
+        await changedFn();
         made++; need--;
         log('💰 已挂出 100 颗钻石,总价 ' + (price / 100).toFixed(2) + ' USDT(按全服第二低单价 ' + (unitCents / 100).toFixed(4) + ' USDT/颗)');
         await sleep(600);
@@ -1097,7 +1112,7 @@
     p.style.cssText = 'position:fixed;left:10px;bottom:10px;z-index:99999;width:308px;background:rgba(12,14,20,.92);color:#e8e6df;border:1px solid #b8860b;border-radius:10px;font:12px/1.5 system-ui,sans-serif;padding:8px 10px;box-shadow:0 4px 18px rgba(0,0,0,.5)';
     p.innerHTML =
       '<div id="scb-head" style="display:flex;justify-content:space-between;align-items:center;cursor:move;user-select:none">' +
-      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.8</b>' +
+      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.8.1</b>' +
       '<span id="scb-fold" style="cursor:pointer;padding:0 6px;color:#ffd75e">—</span></div>' +
       '<div id="scb-body">' +
       '<button id="scb-btn" style="width:100%;margin:6px 0;padding:6px;background:#b8860b;color:#111;border:0;border-radius:6px;font-weight:700;cursor:pointer">▶ 开始自动挖矿</button>' +
@@ -1135,7 +1150,7 @@
     });
     head.addEventListener('pointerup', () => { drag = null; });
     renderCfgButtons();
-    log('v6.8 就绪:进游戏自动开启(点过停止的除外)。');
+    log('v6.8.1 就绪:进游戏自动开启(点过停止的除外)。');
   }
   const CFG_DEFS = [['attack', '⚔攻击'], ['boss', '👹大怪'], ['cycle', '🗺️切图'], ['sell', '💰卖钻'], ['forge', '🔨升武器'], ['build', '🏠升老家'], ['hire', '👥招募'], ['miners', '⛏派矿工'], ['repair', '🧱修墙']];
   function renderCfgButtons() {
@@ -1197,7 +1212,7 @@
         bot.startedAt = Date.now();
         try { localStorage.setItem('scb_auto', '1'); } catch (e) {}
         if (elBtn) elBtn.textContent = '⏹ 停止';
-        log('Bot v6.8 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
+        log('Bot v6.8.1 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
         bot.tickTimer = setInterval(tick, 100);
         decide();
       }

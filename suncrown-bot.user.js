@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Suncrown 自动挖矿 Bot
 // @namespace    suncrown-bot
-// @version      6.11.3
+// @version      6.11.4
 // @description  烈日王城自动采集:实时游戏状态直读(无存档滞后)+A*级城门绕行+自动招矿工/弩手/派矿工/修墙/升级+后台保活
 // @match        https://suncrown.tapegame.org/*
 // @run-at       document-start
@@ -10,6 +10,7 @@
 // @downloadURL  https://raw.githubusercontent.com/Cervantesboss/suncrown-bot/main/suncrown-bot.user.js
 // ==/UserScript==
 /*
+ * v6.11.4:次选区加已受伤条件(不满血):满血刚刷新的大怪不再触发——v6.11.3 测试 4 次 Lv6 满血次选全没进成场(已被别人先占);只打被人打过又停手(被放弃)的。
  * v6.11.3:卖钻改按单价定颗数(用户 2026-12-10 口径):每单固定总价 0.12 USDT(按全服最低单价挂),颗数=12 美分÷最低单价,随市价变;不再固定 300 颗一批;持有<300 仍停挂、每单前仍复查可交易钻够不够本单颗数。
  * v6.11.2:修两个实测 bug(2026-12-10 22:29-22:42 观察):①补刀区加真残血条件(≤25%),满血刚刷新的低级怪不再触发——12 次补刀全是这种,进场时怪早死了;②卖钻可交易钻算错:市场模块 bound() 返回的是钱包地址(0x…串),Math.floor 当十六进制数算出恒为 0,巡检永远不挂单,改只用 g.gemBound。
  * v6.11.1:低级怪也要(用户定:蚊子腿也是肉):狙击等级过滤取消,1-10 级全打,仍按 DPS 阈值与停手判定进场。
@@ -94,7 +95,7 @@
  */
 (function () {
   'use strict';
-  const VER = '6.11.3';
+  const VER = '6.11.4';
 
   // ---------- 1. document-start:捕获游戏内部实例(必须赶在游戏初始化前) ----------
   const REFS = (window.__SCB_REFS__ = window.__SCB_REFS__ || { game: null, hud: null, world: null, market: null });
@@ -735,7 +736,7 @@
       if (b.hp >= 12000 && b.hp <= 48000 && ratio <= 0.25 && h.still >= 1) why = '黄金狙击';
       else if (b.hp >= 1 && b.hp < 12000 && ratio <= 0.25 && h.still >= 1) why = '补刀'; // v6.11.2:必须真残血(≤25%),满血刚刷新的低级怪(2000/2000 这种)不进——12 次补刀全是这种,进场时怪早死了
       else if (b.hp >= 12000 && b.hp <= 35000 && h.drop > 0 && killSec < (b.hp / h.drop) * 0.8) why = '高速抢收';
-      else if (b.hp > 48000 && b.hp <= 100000 && h.still >= 1) why = '次选(停手)';
+      else if (b.hp > 48000 && b.hp <= 100000 && b.hp < b.max && h.still >= 1) why = '次选(停手)'; // v6.11.4:必须已受伤(不满血),满血刚刷新的不进——4 次 Lv6 满血次选全没进成场(已被别人先占)
       else continue;
       if (!best || killSec < best.killSec || (killSec === best.killSec && (b.lv || 0) > (best.b.lv || 0))) best = { b, why, killSec };
     }
@@ -1438,7 +1439,7 @@
     p.style.cssText = 'position:fixed;left:10px;bottom:10px;z-index:99999;width:308px;background:rgba(12,14,20,.92);color:#e8e6df;border:1px solid #b8860b;border-radius:10px;font:12px/1.5 system-ui,sans-serif;padding:8px 10px;box-shadow:0 4px 18px rgba(0,0,0,.5)';
     p.innerHTML =
       '<div id="scb-head" style="display:flex;justify-content:space-between;align-items:center;cursor:move;user-select:none">' +
-      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.11.3</b>' +
+      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.11.4</b>' +
       '<span id="scb-fold" style="cursor:pointer;padding:0 6px;color:#ffd75e">—</span></div>' +
       '<div id="scb-body">' +
       '<button id="scb-btn" style="width:100%;margin:6px 0;padding:6px;background:#b8860b;color:#111;border:0;border-radius:6px;font-weight:700;cursor:pointer">▶ 开始自动挖矿</button>' +
@@ -1476,7 +1477,7 @@
     });
     head.addEventListener('pointerup', () => { drag = null; });
     renderCfgButtons();
-    log('v6.11.3 就绪:进游戏自动开启(点过停止的除外)。');
+    log('v6.11.4 就绪:进游戏自动开启(点过停止的除外)。');
   }
   const CFG_DEFS = [['attack', '⚔攻击'], ['boss', '👹大怪'], ['cycle', '🗺️切图'], ['crate', '📦开箱'], ['quest', '🎯任务'], ['sell', '💰卖钻'], ['relic', '🔮圣物'], ['forge', '🔨升武器'], ['build', '🏠升老家'], ['hire', '👥招募'], ['miners', '⛏派矿工'], ['repair', '🧱修墙']];
   function renderCfgButtons() {
@@ -1538,7 +1539,7 @@
         bot.startedAt = Date.now();
         try { localStorage.setItem('scb_auto', '1'); } catch (e) {}
         if (elBtn) elBtn.textContent = '⏹ 停止';
-        log('Bot v6.11.3 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
+        log('Bot v6.11.4 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
         bot.tickTimer = setInterval(tick, 100);
         decide();
       }

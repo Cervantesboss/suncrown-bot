@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Suncrown 自动挖矿 Bot
 // @namespace    suncrown-bot
-// @version      6.10.8
+// @version      6.11.0
 // @description  烈日王城自动采集:实时游戏状态直读(无存档滞后)+A*级城门绕行+自动招矿工/弩手/派矿工/修墙/升级+后台保活
 // @match        https://suncrown.tapegame.org/*
 // @run-at       document-start
@@ -10,6 +10,7 @@
 // @downloadURL  https://raw.githubusercontent.com/Cervantesboss/suncrown-bot/main/suncrown-bot.user.js
 // ==/UserScript==
 /*
+ * v6.11.0:大怪改残血狙击(Gemini Neon 2026-12-10 方案+源码核实+用户定按等级打高级怪):只打 Lv6+ 高级怪,按实测 DPS 定阈值(黄金 1.2-4.8 万且≤25%且停手/补刀 <1.2 万/次选 4.8-10 万且停手/>10 万不进);DPS 每场实测自校准(初值 3960);进场快照>10 万立刻撤退;cut 结算 200ms 后补刀(最多 2 次);黄昏守卫放宽到 8 秒(竞技场内时钟暂停已核实);世界首领仍立刻进场打满。
  * v6.10.8:最低价取全市场实时最低(含自己在架的单):之前算最低价排除了自己的单,自己在架的单就是全场最低时新补的单会按别人更高的价挂;现在新单/改价都按全市场最低价挂。定价每轮都向游戏服务器实时拉订单簿,不缓存、不写死。
  * v6.10.7:卖钻改 300 颗一批(用户 2026-12-10 口径):300 颗按最低价折合 0.24 USDT;3 单在架共押 900 颗;巡检 10 分钟改 5 分钟;改价不限满 3 单,在架最高价高于最低价就下架重挂。
  * v6.10.6:卖钻改 200 颗一批(用户 2026-12-10 口径):100 颗按最低价折合 0.08 USDT 低于服务器最低 0.10,200 颗折合 0.16 可正常挂;10 美分下限保留作兜底。
@@ -90,7 +91,7 @@
  */
 (function () {
   'use strict';
-  const VER = '6.10.8';
+  const VER = '6.11.0';
 
   // ---------- 1. document-start:捕获游戏内部实例(必须赶在游戏初始化前) ----------
   const REFS = (window.__SCB_REFS__ = window.__SCB_REFS__ || { game: null, hud: null, world: null, market: null });
@@ -664,8 +665,8 @@
     }
   }
 
-  // ---------- 10.5 大怪全自动(v6.2:大地图大怪+世界首领,检测到立刻进场打) ----------
-  bot.bossRt = { lastScan: 0, lastFightAt: 0, lastRefresh: 0, lastWbPoll: 0, scanBusy: false, failIds: new Map(), tries: new Map(), wasArena: false, dealt: 0, lastPopupScan: 0, resultSeenAt: 0, sectorIdx: 0, lastBossCount: -1, lastSkipLog: 0, knownBossIds: new Set(), fightBusy: false, sweepBusy: false, lastSweep: 0, wbPollBusy: false, wbInfo: null, lastWbZeroLog: 0 };
+  // ---------- 10.5 大怪全自动·残血狙击(v6.11:Gemini Neon 方案+源码核实:只打 Lv6+ 高级怪,按实测 DPS 定阈值狙击残血,不再见怪就进;世界首领仍立刻进场打满) ----------
+  bot.bossRt = { lastScan: 0, lastFightAt: 0, lastRefresh: 0, lastWbPoll: 0, scanBusy: false, failIds: new Map(), tries: new Map(), wasArena: false, dealt: 0, lastPopupScan: 0, resultSeenAt: 0, sectorIdx: 0, lastBossCount: -1, lastSkipLog: 0, fightBusy: false, sweepBusy: false, lastSweep: 0, wbPollBusy: false, wbInfo: null, lastWbZeroLog: 0, hpHist: new Map(), dps: 3960, cutRetry: null, currentBossId: null, currentBossLv: 0, lastFightDealt: 0, lastResult: null, retreated: false };
   function worldRef() { const w = REFS.world; return (w && typeof w.onBossFight === 'function') ? w : null; }
   function maybeBossScan() {
     const rt = bot.bossRt, now = Date.now();
@@ -690,52 +691,133 @@
     const sec = SECTORS[rt.sectorIdx % SECTORS.length]; rt.sectorIdx++;
     w.net.worldArea(sec[0], sec[1], 40).then(res => {
       try { w.merge(res); } catch (e) {}
+      trackBossHp(res && Array.isArray(res.bosses) ? res.bosses : []); // v6.11:只用本轮刚拉回的扇区数据记血量(合图后的全表含 stale 扇区,会把没刷新误判成停手)
       const all = (w.data && Array.isArray(w.data.bosses)) ? w.data.bosses.filter(b => b && b.hp > 0) : [];
+      const aliveIds = new Set(all.map(b => b.id));
+      for (const id of [...rt.hpHist.keys()]) { if (!aliveIds.has(id)) rt.hpHist.delete(id); } // 死了的怪清掉血量记录
       if (all.length !== rt.lastBossCount) {
         rt.lastBossCount = all.length;
         if (all.length) log('👹 大地图现有大怪 ' + all.length + ' 只(' + all.map(b => 'Lv' + b.lv).join('/') + ')');
       }
     }).catch(() => {}).finally(() => { rt.sweepBusy = false; });
   }
-  // 进场开打(普通大怪):记次数→调游戏入口→5 秒后验有没有真进场,没进成拉黑 5 分钟
-  async function tryEnterBoss(b, rec) {
+  // ---------- 10.5b 残血狙击(v6.11):血量追踪 + DPS 自校准 + 狙击判定 ----------
+  // DPS 初值 3960:Lv8 实测一场打 356493 伤害(按 90 秒计);每场打完用 dealt/sec 实测重算,阈值跟着 DPS 走,不写死
+  function trackBossHp(fresh) {
+    const rt = bot.bossRt, now = Date.now();
+    if (!Array.isArray(fresh)) return;
+    for (const b of fresh) {
+      if (!b || !b.id || !(b.hp > 0)) continue;
+      const prev = rt.hpHist.get(b.id);
+      if (!prev) { rt.hpHist.set(b.id, { hp: b.hp, ts: now, still: 0, drop: 0 }); continue; }
+      const dt = Math.max(0.1, (now - prev.ts) / 1000);
+      if (b.hp === prev.hp) { prev.still++; prev.drop = 0; } // 血量没变:停手计数+1,掉血速率清零
+      else if (b.hp < prev.hp) { const r = (prev.hp - b.hp) / dt; prev.drop = prev.drop > 0 ? prev.drop * 0.5 + r * 0.5 : r; prev.still = 0; }
+      else { prev.still = 0; prev.drop = 0; } // 血量涨了(刷新/换怪),速率清零
+      prev.hp = b.hp; prev.ts = now;
+    }
+  }
+  // 狙击判定:输入当前大怪列表,返回 {b, why, killSec} 或 null。只打 Lv6+;阈值全部由实测 DPS 现算
+  function snipeEval(bosses) {
+    const rt = bot.bossRt, now = Date.now(), dps = rt.dps || 3960;
+    let best = null;
+    for (const b of bosses) {
+      if (!b || !(b.hp > 0) || (b.lv || 0) < 6) continue; // 低级怪不要(用户口径:按等级打高级怪)
+      const f = rt.failIds.get(b.id); if (f && now - f <= 300000) continue;
+      const tr = rt.tries.get(b.id); if (tr && tr.n >= 3 && now - tr.t <= 1800000) continue;
+      const h = rt.hpHist.get(b.id);
+      if (!h || now - h.ts > 3000) continue; // 没新鲜血量读数不进(读数过期可能是死了或已不在)
+      const killSec = b.hp / dps, ratio = b.max > 0 ? b.hp / b.max : 1;
+      let why = '';
+      if (b.hp >= 12000 && b.hp <= 48000 && ratio <= 0.25 && h.still >= 1) why = '黄金狙击';
+      else if (b.hp >= 1 && b.hp < 12000 && h.still >= 1) why = '补刀';
+      else if (b.hp >= 12000 && b.hp <= 35000 && h.drop > 0 && killSec < (b.hp / h.drop) * 0.8) why = '高速抢收';
+      else if (b.hp > 48000 && b.hp <= 100000 && h.still >= 1) why = '次选(停手)';
+      else continue;
+      if (!best || killSec < best.killSec || (killSec === best.killSec && (b.lv || 0) > (best.b.lv || 0))) best = { b, why, killSec };
+    }
+    return best;
+  }
+  // 结算捕获(v6.11):包一层 HUD 的 arenaResult,拿 killed/gone/sec;算实测 DPS;cut 就安排补刀
+  function hookArenaResult() {
+    const hud = REFS.hud, rt = bot.bossRt;
+    if (!hud || typeof hud.arenaResult !== 'function' || hud.__scbArenaHooked) return;
+    hud.__scbArenaHooked = true;
+    const orig = hud.arenaResult.bind(hud);
+    hud.arenaResult = function (e) {
+      try {
+        const r = { killed: !!e.killed, gone: !!e.gone, err: !!e.err, reason: e.reason || '', sec: (typeof e.sec === 'number' ? e.sec : null), lv: e.lv, world: !!e.world, at: Date.now(), bossId: rt.currentBossId };
+        rt.lastResult = r;
+        if (r.sec && r.sec > 0 && rt.lastFightDealt > 0) {
+          const m = Math.round(rt.lastFightDealt / r.sec);
+          if (m > 0) {
+            rt.dps = Math.max(1000, Math.min(20000, Math.round(rt.dps * 0.7 + m * 0.3)));
+            log('📏 大怪战结算:本场伤害 ' + Math.round(rt.lastFightDealt) + ',用时 ' + r.sec + 's,实测有效 DPS 约 ' + m + '/秒(狙击阈值已按 DPS ' + rt.dps + ' 重算)');
+          }
+        }
+        // cut:本地杀了(reason=kill)但服务器没认(!killed),且不是被抢(!gone)也不是网络错(!err) → 怪还剩一丝血,马上补刀(最多 2 次)
+        if (!r.world && r.reason === 'kill' && !r.killed && !r.gone && !r.err && rt.currentBossId) {
+          const prev = rt.cutRetry && rt.cutRetry.id === rt.currentBossId ? rt.cutRetry.n : 0;
+          if (prev < 2) {
+            rt.cutRetry = { id: rt.currentBossId, lv: r.lv, n: prev + 1, at: Date.now() };
+            log('✂️ 服务器只认了一部分伤害(cut),怪还剩一丝血,马上对同一只补刀(第 ' + (prev + 1) + ' 次)');
+          }
+        }
+        if (!r.world) {
+          if (r.killed) log('👑 大怪击杀成功!(Lv' + (r.lv || '?') + ')');
+          else if (r.gone) log('💨 大怪被别人先打死了(gone),只拿到金币');
+        }
+      } catch (err) {}
+      rt.currentBossId = null;
+      return orig(e);
+    };
+  }
+  // 进场开打(普通大怪,狙击):记次数→调游戏入口→5 秒后验有没有真进场,没进成拉黑 5 分钟
+  async function tryEnterBoss(b, why) {
     const w = worldRef(), rt = bot.bossRt;
     if (!w || rt.fightBusy) return;
-    if (bot.state && bot.state.phase === 'day' && bot.state.left < 15) return; // 黄昏将至:竞技场只许白天,边缘进场必失败还白拉黑
+    if (bot.state && bot.state.phase === 'day' && bot.state.left < 8) return; // v6.11:竞技场内时钟暂停(源码核实),进场本身约 1 秒,剩 8 秒足够
     rt.fightBusy = true;
+    rt.currentBossId = b.id; rt.currentBossLv = b.lv || 0; rt.fightStartAt = Date.now(); rt.retreated = false;
     try {
       const prev = rt.tries.get(b.id);
       rt.tries.set(b.id, { n: (prev && Date.now() - prev.t <= 1800000 ? prev.n : 0) + 1, t: Date.now() });
-      log('👹 Lv' + b.lv + ' 大怪(血 ' + Math.ceil(b.hp) + '/' + Math.ceil(b.max) + ',推荐 ' + rec + '),立刻进场开打!');
+      log('👹 狙击 Lv' + b.lv + ' 大怪(血 ' + Math.ceil(b.hp) + '/' + Math.ceil(b.max) + ',' + (why || '进场') + ',预计 ' + Math.ceil(b.hp / (rt.dps || 3960)) + ' 秒打完),立刻进场!');
       await w.onBossFight(b);
       rt.lastFightAt = Date.now();
       await sleep(5000);
       const g2 = REFS.game;
-      if (!g2 || !g2.arena) { rt.failIds.set(b.id, Date.now()); log('大怪没进成场(可能被抢/夜里/次数问题),这只先跳过'); }
-    } catch (e) { rt.failIds.set(b.id, Date.now()); }
+      if (!g2 || !g2.arena) { rt.failIds.set(b.id, Date.now()); rt.currentBossId = null; log('大怪没进成场(可能被抢/夜里/次数问题),这只先跳过'); }
+    } catch (e) { rt.failIds.set(b.id, Date.now()); rt.currentBossId = null; }
     rt.fightBusy = false;
   }
-  // 毫秒级反应(v6.4):每帧盯大怪名单,新面孔一出现(游戏实时推送/快扫刚扫到)立刻进场,不等周期扫描
+  // 狙击触发(v6.11,每 tick):先处理 cut 补刀,再对当前名单跑狙击判定;不再见新怪就进
   function instantBossCheck() {
     const g = REFS.game, w = worldRef(), rt = bot.bossRt, st = bot.state;
     if (!g || !w || !st || rt.fightBusy) return;
+    // cut 补刀优先:结算说怪还剩一丝血,200ms 后对同一只再进一次(不走 3 秒冷却与狙击阈值)
+    if (rt.cutRetry) {
+      const cr = rt.cutRetry;
+      if (Date.now() - cr.at >= 200) {
+        rt.cutRetry = null;
+        if (st.phase === 'day' && st.left >= 8 && !g.arena && !g.down) {
+          const b = (w.data && Array.isArray(w.data.bosses)) ? w.data.bosses.find(x => x && x.id === cr.id && x.hp > 0) : null;
+          if (b) {
+            if (b.hp > 100000) { log('✂️ 补刀目标血量已回升到 ' + Math.ceil(b.hp) + ',放弃补刀'); }
+            else { log('✂️ 补刀进场 Lv' + (b.lv || cr.lv || '?') + '(血 ' + Math.ceil(b.hp) + ')'); tryEnterBoss(b, 'cut 补刀'); }
+          } else log('✂️ 补刀目标已不在地图上(死了),放弃');
+        }
+      }
+      return;
+    }
     const bosses = (w.data && Array.isArray(w.data.bosses)) ? w.data.bosses.filter(b => b && b.hp > 0) : [];
-    const seen = new Set(), fresh = [];
-    for (const b of bosses) { seen.add(b.id); if (!rt.knownBossIds.has(b.id)) fresh.push(b); }
-    rt.knownBossIds = seen;
-    if (!fresh.length) return;
-    if (st.phase !== 'day' || st.left < 30 || g.arena || g.down) return; // 没到能打的时候:名单已记下,白天周期扫描会补上
-    if (Date.now() - rt.lastFightAt < 3000) return; // 刚打完一场缓 3 秒,周期扫描接上
-    const rec = Math.min(10, Math.floor((st.shelter.lv || 1) / 4) + 1), now = Date.now();
-    const cand = fresh.filter(b => {
-      const f = rt.failIds.get(b.id); if (f && now - f <= 300000) return false;
-      const tr = rt.tries.get(b.id); if (tr && tr.n >= 3 && now - tr.t <= 1800000) return false;
-      return true;
-    });
-    if (!cand.length) return;
-    cand.sort((a, b) => (a.hp - b.hp) || (a.lv - b.lv)); // v6.5:1-10 级全打,先挑血少的打得快
-    log('⚡ 新大怪出现,第一时间开打');
-    tryEnterBoss(cand[0], rec);
+    if (!bosses.length) return;
+    if (st.phase !== 'day' || st.left < 8 || g.arena || g.down) return; // v6.11:竞技场内时钟暂停,剩 8 秒够进场
+    if (Date.now() - rt.lastFightAt < 3000) return; // 刚打完一场缓 3 秒
+    const hit = snipeEval(bosses);
+    if (!hit) return;
+    log('🎯 狙击条件命中:' + hit.why);
+    tryEnterBoss(hit.b, hit.why + ',预计 ' + hit.killSec.toFixed(1) + ' 秒');
   }
   // 世界首领快查(v6.6):/world/wboss 每 5 秒查一次存活与剩余次数,不再 60 秒一轮错过窗口
   function pollWorldBoss() {
@@ -767,7 +849,7 @@
     if (!wb || !(wb.hp > 0)) return;
     const left = rt.wbInfo && typeof rt.wbInfo.left === 'number' ? rt.wbInfo.left : null;
     if (left === null || left <= 0) return; // 次数未知等快查(≤5 秒),次数用完不抢
-    if (st.phase !== 'day' || st.left < 30 || g.arena || g.down) return;
+    if (st.phase !== 'day' || st.left < 8 || g.arena || g.down) return; // v6.11:竞技场内时钟暂停,剩 8 秒够进场
     if (Date.now() - rt.lastFightAt < 3000) return;
     const f = rt.failIds.get('world'); if (f && Date.now() - f <= 300000) return;
     const allies = (st.squad || []).filter(u => u && u.t !== 'worker' && (u.hp == null || u.hp > 0)).length;
@@ -777,23 +859,24 @@
   async function tryEnterWorldBoss(wb, left) {
     const w = worldRef(), rt = bot.bossRt;
     if (!w || rt.fightBusy) return;
-    if (bot.state && bot.state.phase === 'day' && bot.state.left < 15) return; // 同上,黄昏不进场
+    if (bot.state && bot.state.phase === 'day' && bot.state.left < 8) return; // v6.11:同上,剩 8 秒够进场
     rt.fightBusy = true;
+    rt.currentBossId = 'world'; rt.currentBossLv = 0; rt.fightStartAt = Date.now(); rt.retreated = false;
     try {
       log('🐉 世界首领存活(血 ' + Math.ceil(wb.hp) + '/' + Math.ceil(wb.max) + '),今日还剩 ' + left + ' 次,立刻进场抢极品矿!');
       await w.onBossFight({ id: 'world', lv: 0, hp: wb.hp, max: wb.max });
       rt.lastFightAt = Date.now();
       await sleep(5000);
       const g2 = REFS.game;
-      if (!g2 || !g2.arena) { rt.failIds.set('world', Date.now()); log('世界首领没进成场,5 分钟后再试'); }
-    } catch (e) { rt.failIds.set('world', Date.now()); }
+      if (!g2 || !g2.arena) { rt.failIds.set('world', Date.now()); rt.currentBossId = null; log('世界首领没进成场,5 分钟后再试'); }
+    } catch (e) { rt.failIds.set('world', Date.now()); rt.currentBossId = null; }
     rt.fightBusy = false;
   }
   async function bossScan() {
     const g = REFS.game, w = worldRef(), rt = bot.bossRt, st = bot.state;
     if (!g || !w || !st || rt.fightBusy) return;
     const now = Date.now();
-    if (st.phase !== 'day' || st.left < 30 || g.arena || g.down) return; // 游戏规定:只能白天、主角没倒下、没在别的战斗里
+    if (st.phase !== 'day' || st.left < 8 || g.arena || g.down) return; // v6.11:竞技场内时钟暂停,剩 8 秒够进场
     if (now - rt.lastFightAt < 3000) return; // v6.5.1:战后只缓 3 秒,场上还有怪就接着打下一只
     // 世界首领(全区共打一只,奖励极品矿+圣物):存活且今日有次数就优先打它
     if (now - rt.lastWbPoll > 60000 && !(rt.failIds.get('world') && now - rt.failIds.get('world') < 300000)) {
@@ -818,18 +901,13 @@
     }
     const bosses = (w.data && Array.isArray(w.data.bosses)) ? w.data.bosses.filter(b => b && b.hp > 0) : [];
     if (!bosses.length) return;
-    const rec = Math.min(10, Math.floor((st.shelter.lv || 1) / 4) + 1); // 游戏自己的推荐等级公式
-    const cand = bosses.filter(b => {
-      const f = rt.failIds.get(b.id); if (f && now - f <= 300000) return false;
-      const tr = rt.tries.get(b.id); if (tr && tr.n >= 3 && now - tr.t <= 1800000) return false;
-      return true;
-    });
-    if (!cand.length) {
-      if (now - rt.lastSkipLog > 300000) { rt.lastSkipLog = now; log('大怪共 ' + bosses.length + ' 只,都在冷却/次数上限内,暂不打'); }
+    const hit = snipeEval(bosses); // v6.11:周期扫描也走狙击判定(instant 每 tick 已抢先,这里是兜底)
+    if (!hit) {
+      if (now - rt.lastSkipLog > 300000) { rt.lastSkipLog = now; log('大怪共 ' + bosses.length + ' 只,都没到狙击条件(只打 Lv6+ 残血),暂不打'); }
       return;
     }
-    cand.sort((a, b) => (a.hp - b.hp) || (a.lv - b.lv)); // v6.5:1-10 级全打,先挑血少的清场最快
-    await tryEnterBoss(cand[0], rec);
+    log('🎯 狙击条件命中:' + hit.why);
+    await tryEnterBoss(hit.b, hit.why + ',预计 ' + hit.killSec.toFixed(1) + ' 秒');
   }
   // ---------- 10.6 切图循环(v6.7:切图刷新全图钻石矿;v6.9.1 起只在已解锁的最高两章之间对切) ----------
   bot.cycleRt = { lastTry: 0, badCh: new Map(), lastBadLog: 0 };
@@ -1100,6 +1178,13 @@
     const rt = bot.bossRt;
     rt.wasArena = true;
     if (typeof g.arena.dealt === 'number') rt.dealt = Math.max(rt.dealt, g.arena.dealt);
+    // 快照校验(v6.11):进场快照血量>10 万说明读数过期/怪已刷新,打满要 25 秒以上,立刻撤退止损(不浪费一整场;世界首领不撤)
+    if (!g.arena.world && typeof g.arena.hp === 'number' && g.arena.hp > 100000 && (g.arena.t || 0) < 5 && !rt.retreated) {
+      rt.retreated = true;
+      log('🛑 进场快照血量 ' + Math.ceil(g.arena.hp) + ' 已超 10 万(不是狙击目标),立刻撤退止损');
+      try { g.endArena('retreat'); } catch (e) {}
+      return;
+    }
     const enemies = (g.enemies || []).filter(e => e && (e.hp == null || e.hp > 0));
     const boss = enemies.find(e => e.arenaBoss) || enemies[0]; // 集火大怪本体:它一倒战斗立刻结束(源码 updateArena)
     if (!boss) { releaseAll(); return; }
@@ -1248,6 +1333,8 @@
     const gNow = bot.live ? REFS.game : null;
     if (bot.bossRt.wasArena && !(gNow && gNow.arena)) {
       bot.bossRt.wasArena = false;
+      bot.bossRt.lastFightDealt = bot.bossRt.dealt || 0; // 结算钩子用它算实测 DPS
+      bot.bossRt.retreated = false;
       log('大怪战结束,本场伤害约 ' + Math.round(bot.bossRt.dealt || 0) + ',奖励由游戏自动结算');
       bot.bossRt.dealt = 0; bot.bossRt.lastFightAt = Date.now();
       bot.bossRt.lastScan = 0; // v6.5:打完立刻重扫,场上还有怪就连着打下一只
@@ -1260,7 +1347,7 @@
       return;
     }
     // v6.2:大怪全自动检测(节流扫描,异步不阻塞主循环)
-    if (bot.cfg.boss && bot.live) { bossSweep(); pollWorldBoss(); if (!bot.busy) { instantWorldBoss(); instantBossCheck(); maybeBossScan(); } }
+    if (bot.cfg.boss && bot.live) { hookArenaResult(); bossSweep(); pollWorldBoss(); if (!bot.busy) { instantWorldBoss(); instantBossCheck(); maybeBossScan(); } }
     if (bot.cfg.cycle && bot.live && !bot.busy) cycleStep();
     if (bot.cfg.sell && bot.live && !bot.busy) marketPatrol();
     if (bot.cfg.relic && bot.live && !bot.busy) relicPatrol();
@@ -1348,7 +1435,7 @@
     p.style.cssText = 'position:fixed;left:10px;bottom:10px;z-index:99999;width:308px;background:rgba(12,14,20,.92);color:#e8e6df;border:1px solid #b8860b;border-radius:10px;font:12px/1.5 system-ui,sans-serif;padding:8px 10px;box-shadow:0 4px 18px rgba(0,0,0,.5)';
     p.innerHTML =
       '<div id="scb-head" style="display:flex;justify-content:space-between;align-items:center;cursor:move;user-select:none">' +
-      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.10.8</b>' +
+      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.11.0</b>' +
       '<span id="scb-fold" style="cursor:pointer;padding:0 6px;color:#ffd75e">—</span></div>' +
       '<div id="scb-body">' +
       '<button id="scb-btn" style="width:100%;margin:6px 0;padding:6px;background:#b8860b;color:#111;border:0;border-radius:6px;font-weight:700;cursor:pointer">▶ 开始自动挖矿</button>' +
@@ -1386,7 +1473,7 @@
     });
     head.addEventListener('pointerup', () => { drag = null; });
     renderCfgButtons();
-    log('v6.10.8 就绪:进游戏自动开启(点过停止的除外)。');
+    log('v6.11.0 就绪:进游戏自动开启(点过停止的除外)。');
   }
   const CFG_DEFS = [['attack', '⚔攻击'], ['boss', '👹大怪'], ['cycle', '🗺️切图'], ['crate', '📦开箱'], ['quest', '🎯任务'], ['sell', '💰卖钻'], ['relic', '🔮圣物'], ['forge', '🔨升武器'], ['build', '🏠升老家'], ['hire', '👥招募'], ['miners', '⛏派矿工'], ['repair', '🧱修墙']];
   function renderCfgButtons() {
@@ -1448,7 +1535,7 @@
         bot.startedAt = Date.now();
         try { localStorage.setItem('scb_auto', '1'); } catch (e) {}
         if (elBtn) elBtn.textContent = '⏹ 停止';
-        log('Bot v6.10.8 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
+        log('Bot v6.11.0 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
         bot.tickTimer = setInterval(tick, 100);
         decide();
       }

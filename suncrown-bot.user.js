@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Suncrown 自动挖矿 Bot
 // @namespace    suncrown-bot
-// @version      6.12.1
+// @version      6.12.2
 // @description  烈日王城自动采集:实时游戏状态直读(无存档滞后)+A*级城门绕行+自动招矿工/弩手/派矿工/修墙/升级+后台保活
 // @match        https://suncrown.tapegame.org/*
 // @run-at       document-start
@@ -10,7 +10,7 @@
 // @downloadURL  https://raw.githubusercontent.com/Cervantesboss/suncrown-bot/main/suncrown-bot.user.js
 // ==/UserScript==
 /*
- * v6.12.1:天亮切图加 2 秒延迟(用户 2026-12-11 口径:天亮不要立即切图):天亮后 2 秒才切(窗口 2–15 秒),不是天亮那一刻就切。
+ * v6.12.2:修天亮切图 2 秒延迟的坑(2026-12-11 实测:v6.12.1 三天天亮都没切成):天亮后主角立刻出门挖矿,不到 1 秒就走出营地,2 秒延迟一到主角已不在营地、切图切不成。改成天亮后 2 秒内主角待在营地等切图(家务照做),2 秒一到切图先切、切完再出门;切不成(被拒)2 秒后也照常出门,不死等。
  * v6.12.0:切图新机制(用户 2026-12-11 口径,只做规则 1 和 3;规则 2 定时切、规则 4 扩到 4 张暂不做):1)黑夜转白天立刻切图(天亮时主角已在营地,立刻切对切的另一张,不管本图还有没有矿);3)天黑前切回收益最大=最高章(白天剩≤25 秒且不在最高章,就切回最高章守夜;天黑前切不拦 left<40)。仍只在最高两章之间对切。
  * v6.11.8:高血怪也不等了(用户 2026-12-11 口径:延迟进场会被高级玩家先秒掉):黄金/补刀/次选区全部取消残血(≤25%)与停手门槛,血≤10 万见怪就进;5 级下仍见怪就进;血>10 万(7 级满血以上)仍不进,按现在 DPS 打不死会超时。
  * v6.11.7:低级抢进从 Lv1–Lv3 扩到 5 级下（Lv1–Lv4）:都是秒杀,等就抢不到(用户 2026-12-10 口径)。
@@ -101,7 +101,7 @@
  */
 (function () {
   'use strict';
-  const VER = '6.12.1';
+  const VER = '6.12.2';
 
   // ---------- 1. document-start:捕获游戏内部实例(必须赶在游戏初始化前) ----------
   const REFS = (window.__SCB_REFS__ = window.__SCB_REFS__ || { game: null, hud: null, world: null, market: null });
@@ -1445,7 +1445,8 @@
       else releaseAll();
       if (!bot.busy) {
         if (bot.cfg.repair && st.phase === 'night' && st.shelter && st.shelter.lv > 0 && st.shelter.hp < (st.shelter.max || 1e9) * 0.4 && performance.now() - bot.lastEmerRepair > 20000) { bot.lastEmerRepair = performance.now(); repairWall(); }
-        const canGo = st.phase === 'day' && st.left > 25 && st.hero.hp > 45;
+        const inDawnDelay = bot.cycleRt.dawnAt && Date.now() - bot.cycleRt.dawnAt < 2000; // v6.12.2:天亮切图延迟 2 秒——天亮后 2 秒内主角待在营地等切图(家务照做),不然 2 秒一到主角已走出营地、切图切不成;2 秒后切完(或切不成)再出门
+        const canGo = st.phase === 'day' && st.left > 25 && st.hero.hp > 45 && !inDawnDelay;
         if (canGo) { bot.mode = 'idle'; bot.modeT = 0; decide(); }
       }
     } else { // idle
@@ -1465,7 +1466,7 @@
     p.style.cssText = 'position:fixed;left:10px;bottom:10px;z-index:99999;width:308px;background:rgba(12,14,20,.92);color:#e8e6df;border:1px solid #b8860b;border-radius:10px;font:12px/1.5 system-ui,sans-serif;padding:8px 10px;box-shadow:0 4px 18px rgba(0,0,0,.5)';
     p.innerHTML =
       '<div id="scb-head" style="display:flex;justify-content:space-between;align-items:center;cursor:move;user-select:none">' +
-      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.12.1</b>' +
+      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.12.2</b>' +
       '<span id="scb-fold" style="cursor:pointer;padding:0 6px;color:#ffd75e">—</span></div>' +
       '<div id="scb-body">' +
       '<button id="scb-btn" style="width:100%;margin:6px 0;padding:6px;background:#b8860b;color:#111;border:0;border-radius:6px;font-weight:700;cursor:pointer">▶ 开始自动挖矿</button>' +
@@ -1503,7 +1504,7 @@
     });
     head.addEventListener('pointerup', () => { drag = null; });
     renderCfgButtons();
-    log('v6.12.1 就绪:进游戏自动开启(点过停止的除外)。');
+    log('v6.12.2 就绪:进游戏自动开启(点过停止的除外)。');
   }
   const CFG_DEFS = [['attack', '⚔攻击'], ['boss', '👹大怪'], ['cycle', '🗺️切图'], ['crate', '📦开箱'], ['quest', '🎯任务'], ['sell', '💰卖钻'], ['relic', '🔮圣物'], ['forge', '🔨升武器'], ['build', '🏠升老家'], ['hire', '👥招募'], ['miners', '⛏派矿工'], ['repair', '🧱修墙']];
   function renderCfgButtons() {
@@ -1565,7 +1566,7 @@
         bot.startedAt = Date.now();
         try { localStorage.setItem('scb_auto', '1'); } catch (e) {}
         if (elBtn) elBtn.textContent = '⏹ 停止';
-        log('Bot v6.12.1 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
+        log('Bot v6.12.2 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
         bot.tickTimer = setInterval(tick, 100);
         decide();
       }

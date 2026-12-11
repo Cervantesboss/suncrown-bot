@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Suncrown 自动挖矿 Bot
 // @namespace    suncrown-bot
-// @version      6.12.8
+// @version      6.13.0
 // @description  烈日王城自动采集:实时游戏状态直读(无存档滞后)+A*级城门绕行+自动招矿工/弩手/派矿工/修墙/升级+后台保活
 // @match        https://suncrown.tapegame.org/*
 // @run-at       document-start
@@ -10,6 +10,7 @@
 // @downloadURL  https://raw.githubusercontent.com/Cervantesboss/suncrown-bot/main/suncrown-bot.user.js
 // ==/UserScript==
 /*
+ * v6.13.0:新增自动拿据点(用户令,面板「🏳️据点」开关默认开)。源码核实机制:每章 6 个据点顺序打,主角进 20 格刷守军(阶 t=章*6+序+1,守军数/血/伤随阶涨),跑出 40 格守军重置,打光服务器发金+钻(第 3/6 个给圣物)。打法:营地出发切到最低阶未打据点章节,走到据点中心站桩输出,血<55%/天黑/打太久/杀速不够撤退回营再切回原章;按守军总血与实测 DPS 估算清场>70 秒不打(日志报原因),失败冷却 1 小时。打据点期间不进大怪场不切图,免得守军重置。
  * v6.12.8:实测(2026-12-11 17:57–18:09)天亮切火山被游戏拒绝、拉黑 10 分钟连挡约 4 个天亮窗口整窗没轮换:切图被拒拉黑改 70 秒(下个天亮/天黑前还能试),拒绝日志带诊断(位置半径/白天剩余/canTravel/travelOk)。老家升级失败日志带成本与现有木石金钻,看清卡在哪样材料。
  * v6.12.7:采纳 Neon 审查建议的安全子集(用户令换问法再问 Neon,Neon 按收益排序给了并发/长跑/请求量/状态管理四类;逐条对代码核实后落地):①家务与卖钻/圣物巡检互斥(巡检跑着时家务延后重试,两巡检也不重叠),防并发挂单与家务打架;②删周期扫描里重复的世界首领分支(快查+即时进场已覆盖,旧分支提前释放进场锁有重复进场窗口);③修墙加防重入,紧急修墙与家务修墙不叠跑;④网络请求统一加超时(大怪扫描/世界首领/市场接口/进场/存档拉取),await 挂死不再永久卡住模块;tick 里加 busy 标志 TTL 自愈兜底;⑤大怪拉黑/次数 Map 定期清过期,防 24 小时长跑膨胀;⑥世界首领今日次数打完后快查从 2 秒降到 30 分钟一次;⑦大怪扫描在不可能进场时(进场中/战后冷却/黄昏)跳过请求。不采纳:放慢大怪扫描(用户要最低延迟,发现就进)、市场订单簿提前停翻页(排序按总价时可能漏掉更低单价,省的请求可忽略)、setMode 大重构(改动面大易回归,暂缓)。另招兵宝石附加费守卫一并放开,与 v6.12.6 升级可花可交易钻口径一致,免得绑定钻花光后招兵停摆。
  * v6.12.6:用户拍板升武器默认开、老家可花可交易钻冲级解锁新地图:升武器开关默认改开,并一次性把升武器/升老家开关打开存盘(存档配置会盖掉默认值,且两开关可能已被旧看门狗误关);升老家去掉绑定钻守卫,绑定钻不够时直接花可交易钻冲级(每级约 320+ 钻,材料不够游戏自己拒绝);武器和军营的绑定钻守卫一并放开(钻成本小,几十颗,免得老家把绑定钻花光后武器被卡住升不动),升级花钻在日志里标明。看门狗日志改中性提示(升级花可交易钻已授权,不再报警)。
@@ -107,7 +108,7 @@
  */
 (function () {
   'use strict';
-  const VER = '6.12.8';
+  const VER = '6.13.0';
 
   // ---------- 1. document-start:捕获游戏内部实例(必须赶在游戏初始化前) ----------
   const REFS = (window.__SCB_REFS__ = window.__SCB_REFS__ || { game: null, hud: null, world: null, market: null });
@@ -190,7 +191,7 @@
     stats: { startInv: null, kills: 0 },
     moKnown: null, fullBarracksKey: null, panel: null, logEl: null, statEl: null,
     startedAt: 0, tickTimer: null, uiTimer: null, lastUiMs: 0,
-    cfg: { attack: true, boss: true, cycle: true, crate: true, quest: true, sell: true, relic: true, forge: true, build: true, hire: true, miners: true, repair: true },
+    cfg: { attack: true, boss: true, cycle: true, crate: true, quest: true, post: true, sell: true, relic: true, forge: true, build: true, hire: true, miners: true, repair: true },
     keepAlive: { lastNativeFrame: 0, heartbeatMs: 0, audioOn: false, worker: null }
   };
   try { const savedCfg = JSON.parse(localStorage.getItem('scb_cfg') || 'null'); if (savedCfg) Object.assign(bot.cfg, savedCfg); } catch (e) {}
@@ -440,7 +441,7 @@
   }
   function decide() {
     const st = bot.state; if (!st || !bot.running) return;
-    if (bot.mode === 'go' || bot.mode === 'gather' || bot.mode === 'home' || bot.mode === 'sweep') {
+    if (bot.mode === 'go' || bot.mode === 'gather' || bot.mode === 'home' || bot.mode === 'sweep' || bot.mode === 'post') {
       const t = bot.target;
       if (bot.mode === 'go' && t && t.kind !== 'home' && t.id != null && !nodeAlive(t)) { bot.target = null; bot.mode = 'idle'; }
       else return;
@@ -1020,6 +1021,97 @@
       }
     }
   }
+  // ---------- 10.6b 自动拿据点(v6.13.0 用户令新增,面板「🏳️据点」开关默认开) ----------
+  // 机制(源码核实):每章 6 个据点(k0-5,半径 24-49),按顺序打 cleared[ch];主角进 20 格刷守军(n=min(28,4+t),阶 t=ch*6+k+1,血倍率 1.6*1.24^t、t>24 后放缓,伤倍率 1.09^t),守军拴在据点 14 格内,主角跑出 40 格守军重置满血;打光守军服务器发奖励(金+钻,第 3/6 个给圣物)并推进 cleared。打法:营地出发→切到最低阶未打据点的章节→走到据点中心站桩输出(小弟跟随)→血低/天黑/打太久撤退回营→切回原章节。估算清场太久不打,失败冷却防死循环送死。
+  bot.postRt = { phase: 'idle', ch: -1, k: -1, x: 0, z: 0, originCh: -1, startAt: 0, fightAt: 0, lastCheck: 0, lastBlockLog: 0, failUntil: new Map(), guardHp0: 0, clearedBefore: 0, reward: null, tier: 0 };
+  const POST_FOE = [[44.7, 10], [43.5, 8.4], [68.6, 9.1], [77.2, 11.3], [114.2, 13], [54.6, 9.1], [125, 12.3], [123.6, 11.8], [93.2, 10.2], [61.6, 7.5], [117.2, 10.4], [125, 11.8], [210, 15], [176, 13.6], [176, 13.6], [183.3, 13.5]]; // 各章守军基础血/伤均值(源码 enemies 表+chapter.foes)
+  const POST_CH_NAMES = ['沙漠', '草地', '戈壁', '城池', '雪原', '盐湖', '火山', '峡谷', '沼泽', '海岸', '雨林', '月漠', '冰川', '遗迹', '神殿', '王座'];
+  function postTierInfo(ch, k) {
+    const t = ch * 6 + k + 1;
+    const n = Math.min(28, 4 + t);
+    const hpMul = t <= 24 ? 1.6 * Math.pow(1.24, t) : 1.6 * Math.pow(1.24, 24) * Math.pow(1.045, t - 24);
+    const foe = POST_FOE[ch] || [100, 12];
+    const totalHp = n * foe[0] * hpMul * 1.07; // 精英首领血 x3,约 +7%
+    const reward = { gold: Math.round(t <= 24 ? 30 * Math.pow(1.17, t) : 30 * Math.pow(1.17, 24) * Math.pow(1.04, t - 24)), gem: 1 + Math.floor(t / 3) };
+    return { t, n, hpMul, totalHp, reward };
+  }
+  function postCandidate() {
+    const g = REFS.game; if (!g || !Array.isArray(g.cleared)) return null;
+    let best = null;
+    for (let ch = 0; ch < 16; ch++) {
+      const k = g.cleared[ch] || 0;
+      if (k >= 6) continue;
+      let can = ch === g.ch;
+      if (!can) { try { can = typeof g.canTravel === 'function' && !!g.canTravel(ch); } catch (e) {} }
+      if (!can) continue;
+      const info = postTierInfo(ch, k);
+      if (!best || info.t < best.info.t) best = { ch, k, info };
+    }
+    return best;
+  }
+  function postStep() {
+    const g = REFS.game, st = bot.state, rt = bot.postRt;
+    if (!g || !st || !bot.live || rt.phase !== 'idle') return;
+    if (!bot.cfg.post || bot.busy || g.arena || g.down || bot.bossRt.fightBusy) return;
+    if (bot.mode !== 'home' && bot.mode !== 'idle') return;
+    if (Math.hypot(bot.pos.x, bot.pos.z) >= CAMP_R) return; // 只从营地出发(切图也要在营地)
+    const now = Date.now();
+    if (now - rt.lastCheck < 5000) return;
+    rt.lastCheck = now;
+    if (st.phase !== 'day' || st.left < 65) return; // 白天剩太少不出发,免得打一半天黑
+    if (bot.cycleRt.dawnAt && now - bot.cycleRt.dawnAt < 15000) return; // 天亮窗口先让切图走完
+    if (st.hero.hp < (st.maxHp || 100) * 0.85 || st.hero.food < 20) return;
+    const cand = postCandidate();
+    if (!cand) return;
+    if ((rt.failUntil.get(cand.info.t) || 0) > now) return;
+    const dps = Math.max(3000, Math.min(24000, (bot.bossRt.dps || 3960) * 0.8));
+    const clearSec = cand.info.totalHp / dps;
+    if (clearSec > 70) {
+      if (now - rt.lastBlockLog > 600000) { rt.lastBlockLog = now; log('🏳️ 据点:最低未打是' + POST_CH_NAMES[cand.ch] + '第' + (cand.k + 1) + '个(阶' + cand.info.t + ',守军' + cand.info.n + '只总血约' + Math.round(cand.info.totalHp / 1000) + 'k),按现战力估算要打' + Math.round(clearSec) + '秒太久,先不打,等战力涨'); }
+      return;
+    }
+    startPostRun(cand, clearSec);
+  }
+  function startPostRun(cand, clearSec) {
+    const g = REFS.game, rt = bot.postRt, hud = REFS.hud;
+    rt.originCh = g.ch; rt.ch = cand.ch; rt.k = cand.k; rt.tier = cand.info.t; rt.reward = cand.info.reward;
+    rt.clearedBefore = g.cleared[cand.ch] || 0;
+    if (cand.ch !== g.ch) {
+      let ok = false;
+      try { ok = !!(hud && typeof hud.onTravel === 'function' && hud.onTravel(cand.ch)); } catch (e) {}
+      if (!ok || REFS.game.ch !== cand.ch) { rt.failUntil.set(cand.info.t, Date.now() + 600000); log('🏳️ 据点:切去' + POST_CH_NAMES[cand.ch] + '被游戏拒绝,10 分钟后再试'); return; }
+      bot.blacklist.clear(); sendMiners(); // 切图重置外派,落地重派
+    }
+    const post = (REFS.game.posts || [])[cand.k];
+    if (!post) { log('🏳️ 据点:没找到据点坐标,放弃本轮'); return; }
+    rt.x = post.x; rt.z = post.z; rt.phase = 'go'; rt.startAt = Date.now(); rt.fightAt = 0; rt.guardHp0 = 0;
+    bot.target = { id: null, kind: 'post', x: post.x, z: post.z, r: 4 };
+    bot.route = planRoute(post.x, post.z);
+    bot.mode = 'post'; bot.modeT = 0;
+    log('🏳️ 自动拿据点:' + POST_CH_NAMES[cand.ch] + '第' + (cand.k + 1) + '/6 个(阶' + cand.info.t + ',守军' + cand.info.n + '只,估算' + Math.round(clearSec) + '秒,奖励约金' + cand.info.reward.gold + '+钻' + cand.info.reward.gem + ((cand.k === 2 || cand.k === 5) ? '+圣物' : '') + '),出发');
+  }
+  function endPostRun(ok, why) {
+    const rt = bot.postRt;
+    releaseAll();
+    if (!ok) rt.failUntil.set(rt.tier, Date.now() + 3600000); // 失败冷却 1 小时,防死循环送死
+    if (why) log('🏳️ 据点' + (ok ? '完成' : '撤退') + ':' + why);
+    rt.phase = 'return'; rt.startAt = Date.now();
+    bot.target = { id: null, kind: 'home', x: 0, z: 2, r: 2 };
+    bot.route = planRoute(0, 2);
+    bot.mode = 'post'; bot.modeT = 0;
+  }
+  function finishPostReturn() {
+    const g = REFS.game, st = bot.state, rt = bot.postRt, hud = REFS.hud;
+    rt.phase = 'idle';
+    bot.target = null; bot.mode = 'idle'; bot.modeT = 0;
+    // 白天还够就切回出发章节续挖矿;天黑/黄昏就留在本章守夜,天亮切图规则会切回最高章
+    if (g && rt.originCh >= 0 && rt.originCh !== g.ch && st && st.phase === 'day' && st.left > 25) {
+      let ok = false;
+      try { ok = !!(hud && typeof hud.onTravel === 'function' && hud.onTravel(rt.originCh)); } catch (e) {}
+      if (ok && REFS.game.ch === rt.originCh) { bot.blacklist.clear(); sendMiners(); log('🏳️ 据点收尾:切回' + POST_CH_NAMES[rt.originCh] + '继续挖矿'); }
+    }
+    decide();
+  }
   // ---------- 10.7 自动卖钻(v6.8 起,用户授权:每单 0.12 USDT、颗数随市价变、最低单价同价、在架保持 3 单、5 分钟一轮;
   // v6.9 起加改价机制:满 3 单时下架自己最高价单、按当前最低价重挂,下架只限此机制内自己的钻石单) ----------
   bot.mktRt = { lastCheck: 0, busy: false, noModuleLogAt: 0 };
@@ -1437,14 +1529,57 @@
       if (nowMs - bot.lastUiMs > 500) { bot.lastUiMs = nowMs; renderPanel(); }
       return;
     }
-    // v6.2:大怪全自动检测(节流扫描,异步不阻塞主循环)
-    if (bot.cfg.boss && bot.live) { hookArenaResult(); bossSweep(); pollWorldBoss(); if (!bot.busy) { instantWorldBoss(); instantBossCheck(); maybeBossScan(); } }
-    if (bot.cfg.cycle && bot.live && !bot.busy) cycleStep();
+    // v6.2:大怪全自动检测(节流扫描,异步不阻塞主循环);v6.13.0 打据点期间不进大怪场、不切图,免得守军重置白打(扫描照常)
+    if (bot.cfg.boss && bot.live) { hookArenaResult(); bossSweep(); pollWorldBoss(); if (!bot.busy && bot.postRt.phase === 'idle') { instantWorldBoss(); instantBossCheck(); maybeBossScan(); } }
+    if (bot.cfg.cycle && bot.live && !bot.busy && bot.postRt.phase === 'idle') cycleStep();
+    if (bot.live && !bot.busy) postStep();
     if (bot.cfg.sell && bot.live && !bot.busy) marketPatrol();
     if (bot.cfg.relic && bot.live && !bot.busy) relicPatrol();
 
     let wantMove = false, wantAttack = false;
-    if (bot.mode === 'go') {
+    if (bot.mode === 'post') {
+      // v6.13.0 自动拿据点驱动:go 去据点→fight 站桩输出→return 回营收尾
+      const rt = bot.postRt, g = REFS.game;
+      const distPost = Math.hypot(rt.x - bot.pos.x, rt.z - bot.pos.z);
+      if (rt.phase === 'go') {
+        if (g && g.down) { endPostRun(false, '主角倒下'); }
+        else if (st.phase === 'night' || (st.phase === 'day' && st.left < 25)) { endPostRun(false, '天黑在即,还没到据点先回营'); }
+        else if (Date.now() - rt.startAt > 45000) { endPostRun(false, '去据点路上超时'); }
+        else if (distPost < 12) { rt.phase = 'fight'; rt.fightAt = Date.now(); rt.guardHp0 = 0; log('🏳️ 到据点,守军出来了,开打'); }
+        else {
+          const leg = currentLeg() || bot.target;
+          steerTo(leg.x, leg.z, leg.kind === 'final' ? 2.5 : 1.7, bot.cfg.attack && !bot.busy);
+          wantMove = true;
+        }
+      } else if (rt.phase === 'fight') {
+        const clearedNow = g && Array.isArray(g.cleared) ? (g.cleared[rt.ch] || 0) : rt.clearedBefore;
+        const taken = clearedNow > rt.clearedBefore || (g && g.postPending && g.postPending.ch === rt.ch && g.postPending.k === rt.k);
+        const guards = g && Array.isArray(g.enemies) ? g.enemies.filter(e => e && e.post === rt.k && e.hp > 0) : [];
+        const guardHp = guards.reduce((a, e) => a + e.hp, 0);
+        if (guardHp > rt.guardHp0) rt.guardHp0 = guardHp;
+        const fightSec = (Date.now() - rt.fightAt) / 1000;
+        if (taken) { endPostRun(true, POST_CH_NAMES[rt.ch] + '第' + (rt.k + 1) + '个据点拿下,奖励约金' + rt.reward.gold + '+钻' + rt.reward.gem + ((rt.k === 2 || rt.k === 5) ? '+圣物' : '')); }
+        else if (g && g.down) { endPostRun(false, '主角倒下,守军剩 ' + guards.length + ' 只'); }
+        else if (rt.guardHp0 > 0 && guardHp <= 0 && fightSec > 5) { endPostRun(true, '守军打光,等服务器确认奖励'); }
+        else if (st.hero.hp < (st.maxHp || 100) * 0.55) { endPostRun(false, '主角血掉到 ' + Math.round(st.hero.hp) + ',保命撤退(守军剩 ' + guards.length + ' 只)'); }
+        else if (st.phase === 'night' || (st.phase === 'day' && st.left < 22)) { endPostRun(false, '天黑在即,守军剩 ' + guards.length + ' 只,先回营守夜'); }
+        else if (fightSec > 75) { endPostRun(false, '打了 ' + Math.round(fightSec) + ' 秒还没打完,守军剩 ' + guards.length + ' 只,撤退'); }
+        else if (fightSec > 12 && rt.guardHp0 > 0 && guardHp > 0 && (rt.guardHp0 - guardHp) / fightSec > 0 && guardHp / ((rt.guardHp0 - guardHp) / fightSec) > st.left - 18) { endPostRun(false, '按当前杀速天黑前打不完,守军剩 ' + guards.length + ' 只,撤退'); }
+        else {
+          steerTo(rt.x, rt.z, 2.5, true); // 站据点中心输出,小弟跟随集火
+          wantAttack = true;
+          wantMove = distPost > 2.5;
+        }
+      } else if (rt.phase === 'return') {
+        if (Math.hypot(bot.pos.x, bot.pos.z) < CAMP_R) { releaseAll(); finishPostReturn(); }
+        else if (Date.now() - rt.startAt > 60000) { rt.phase = 'idle'; bot.target = null; bot.mode = 'idle'; bot.modeT = 0; decide(); }
+        else {
+          const leg = currentLeg() || bot.target;
+          steerTo(leg.x, leg.z, leg.kind === 'final' ? 2.4 : 1.7, bot.cfg.attack && !bot.busy);
+          wantMove = true;
+        }
+      } else { bot.mode = 'idle'; bot.modeT = 0; }
+    } else if (bot.mode === 'go') {
       // v6.10.1 顺路开箱(途中版):去钻石矿路上,脚边 6 格内有宝箱/木箱且比目标矿更近,就顺手改道敲掉;敲完自动回头继续挖矿
       if (bot.cfg.crate && bot.target && bot.target.kind === 'gem') {
         const now2 = Date.now();
@@ -1527,7 +1662,7 @@
     p.style.cssText = 'position:fixed;left:10px;bottom:10px;z-index:99999;width:308px;background:rgba(12,14,20,.92);color:#e8e6df;border:1px solid #b8860b;border-radius:10px;font:12px/1.5 system-ui,sans-serif;padding:8px 10px;box-shadow:0 4px 18px rgba(0,0,0,.5)';
     p.innerHTML =
       '<div id="scb-head" style="display:flex;justify-content:space-between;align-items:center;cursor:move;user-select:none">' +
-      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.12.8</b>' +
+      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.13.0</b>' +
       '<span id="scb-fold" style="cursor:pointer;padding:0 6px;color:#ffd75e">—</span></div>' +
       '<div id="scb-body">' +
       '<button id="scb-btn" style="width:100%;margin:6px 0;padding:6px;background:#b8860b;color:#111;border:0;border-radius:6px;font-weight:700;cursor:pointer">▶ 开始自动挖矿</button>' +
@@ -1565,9 +1700,9 @@
     });
     head.addEventListener('pointerup', () => { drag = null; });
     renderCfgButtons();
-    log('v6.12.8 就绪:进游戏自动开启(点过停止的除外)。');
+    log('v6.13.0 就绪:进游戏自动开启(点过停止的除外)。');
   }
-  const CFG_DEFS = [['attack', '⚔攻击'], ['boss', '👹大怪'], ['cycle', '🗺️切图'], ['crate', '📦开箱'], ['quest', '🎯任务'], ['sell', '💰卖钻'], ['relic', '🔮圣物'], ['forge', '🔨升武器'], ['build', '🏠升老家'], ['hire', '👥招募'], ['miners', '⛏派矿工'], ['repair', '🧱修墙']];
+  const CFG_DEFS = [['attack', '⚔攻击'], ['boss', '👹大怪'], ['cycle', '🗺️切图'], ['crate', '📦开箱'], ['quest', '🎯任务'], ['post', '🏳️据点'], ['sell', '💰卖钻'], ['relic', '🔮圣物'], ['forge', '🔨升武器'], ['build', '🏠升老家'], ['hire', '👥招募'], ['miners', '⛏派矿工'], ['repair', '🧱修墙']];
   function renderCfgButtons() {
     const box = document.getElementById('scb-cfg'); if (!box) return;
     box.innerHTML = '';
@@ -1627,7 +1762,7 @@
         bot.startedAt = Date.now();
         try { localStorage.setItem('scb_auto', '1'); } catch (e) {}
         if (elBtn) elBtn.textContent = '⏹ 停止';
-        log('Bot v6.12.8 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
+        log('Bot v6.13.0 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
         bot.tickTimer = setInterval(tick, 100);
         decide();
       }

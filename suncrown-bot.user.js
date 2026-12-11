@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Suncrown 自动挖矿 Bot
 // @namespace    suncrown-bot
-// @version      6.12.7
+// @version      6.12.8
 // @description  烈日王城自动采集:实时游戏状态直读(无存档滞后)+A*级城门绕行+自动招矿工/弩手/派矿工/修墙/升级+后台保活
 // @match        https://suncrown.tapegame.org/*
 // @run-at       document-start
@@ -10,6 +10,7 @@
 // @downloadURL  https://raw.githubusercontent.com/Cervantesboss/suncrown-bot/main/suncrown-bot.user.js
 // ==/UserScript==
 /*
+ * v6.12.8:实测(2026-12-11 17:57–18:09)天亮切火山被游戏拒绝、拉黑 10 分钟连挡约 4 个天亮窗口整窗没轮换:切图被拒拉黑改 70 秒(下个天亮/天黑前还能试),拒绝日志带诊断(位置半径/白天剩余/canTravel/travelOk)。老家升级失败日志带成本与现有木石金钻,看清卡在哪样材料。
  * v6.12.7:采纳 Neon 审查建议的安全子集(用户令换问法再问 Neon,Neon 按收益排序给了并发/长跑/请求量/状态管理四类;逐条对代码核实后落地):①家务与卖钻/圣物巡检互斥(巡检跑着时家务延后重试,两巡检也不重叠),防并发挂单与家务打架;②删周期扫描里重复的世界首领分支(快查+即时进场已覆盖,旧分支提前释放进场锁有重复进场窗口);③修墙加防重入,紧急修墙与家务修墙不叠跑;④网络请求统一加超时(大怪扫描/世界首领/市场接口/进场/存档拉取),await 挂死不再永久卡住模块;tick 里加 busy 标志 TTL 自愈兜底;⑤大怪拉黑/次数 Map 定期清过期,防 24 小时长跑膨胀;⑥世界首领今日次数打完后快查从 2 秒降到 30 分钟一次;⑦大怪扫描在不可能进场时(进场中/战后冷却/黄昏)跳过请求。不采纳:放慢大怪扫描(用户要最低延迟,发现就进)、市场订单簿提前停翻页(排序按总价时可能漏掉更低单价,省的请求可忽略)、setMode 大重构(改动面大易回归,暂缓)。另招兵宝石附加费守卫一并放开,与 v6.12.6 升级可花可交易钻口径一致,免得绑定钻花光后招兵停摆。
  * v6.12.6:用户拍板升武器默认开、老家可花可交易钻冲级解锁新地图:升武器开关默认改开,并一次性把升武器/升老家开关打开存盘(存档配置会盖掉默认值,且两开关可能已被旧看门狗误关);升老家去掉绑定钻守卫,绑定钻不够时直接花可交易钻冲级(每级约 320+ 钻,材料不够游戏自己拒绝);武器和军营的绑定钻守卫一并放开(钻成本小,几十颗,免得老家把绑定钻花光后武器被卡住升不动),升级花钻在日志里标明。看门狗日志改中性提示(升级花可交易钻已授权,不再报警)。
  * v6.12.5:修自动升级有时不生效(用户 2026-12-11 报:自动升级武器这些貌似有时不生效):查源码确诊三处——①锻造武器和升军营没有钻石守卫(第 8 把武器起要钻、军营 4 级起要钻),绑定钻不够时直接烧可交易钻;②钻石看门狗一见家务期间可交易钻减少就把升老家/升武器开关关掉并存盘,但绑定钻是服务器同步的、本地扣款后账面可交易钻会假性减少,看门狗误触发把自动升级关掉;③锻造/军营有老家等级门槛(第 e 把武器要老家 e-1 级、军营 21 级要老家 60 级),升不动也一声不吭。改法:锻造和军营加绑定钻守卫+门槛检查+失败报原因,锻造改连锻 3 次,看门狗改只报警不关开关(守卫在付款前拦,不会烧可交易钻)。注意:升武器开关默认关(用户 v6.1 拍板),要自动锻造须在面板打开;若开关已被看门狗关掉,更新后手动打开一次即可,之后不会再被误关。
@@ -106,7 +107,7 @@
  */
 (function () {
   'use strict';
-  const VER = '6.12.7';
+  const VER = '6.12.8';
 
   // ---------- 1. document-start:捕获游戏内部实例(必须赶在游戏初始化前) ----------
   const REFS = (window.__SCB_REFS__ = window.__SCB_REFS__ || { game: null, hud: null, world: null, market: null });
@@ -642,8 +643,17 @@
       if (!refreshLive()) await poll();
       if (bot.state && bot.state.shelter.lv > lvB) log('✅ 老家升级→' + bot.state.shelter.lv + ' 级' + (gemCost ? '(花 ' + gemCost + ' 钻)' : ''));
       else {
-        // v6.12.5:升不动报原因,别一声不吭让用户以为自动升级坏了
-        if (Date.now() - (bot.lastBuildFailLog || 0) > 600000) { bot.lastBuildFailLog = Date.now(); log('🏠 老家升级没成(多半木/石/金/钻不够),攒够再升'); }
+        // v6.12.5:升不动报原因,别一声不吭让用户以为自动升级坏了;v6.12.8 带上成本与现有材料,看清卡在哪样
+        if (Date.now() - (bot.lastBuildFailLog || 0) > 600000) {
+          bot.lastBuildFailLog = Date.now();
+          let detail = '';
+          try {
+            const cost = (bot.live && g && g.nextLevel && g.nextLevel.cost) || null;
+            const inv = (bot.state && bot.state.inv) || {};
+            if (cost) detail = ' 需木' + (cost.wood || 0) + '/石' + (cost.stone || 0) + '/金' + (cost.gold || 0) + '/钻' + (cost.gem || 0) + ',现有木' + Math.floor(inv.wood || 0) + '/石' + Math.floor(inv.stone || 0) + '/金' + Math.floor(inv.gold || 0) + '/钻' + Math.floor(inv.gem || 0);
+          } catch (e) {}
+          log('🏠 老家升级没成(多半材料不够),攒够再升' + detail);
+        }
         break;
       }
     }
@@ -999,8 +1009,15 @@
       bot.target = null; bot.mode = 'idle'; bot.modeT = 0;
       sendMiners(); // 切图会把外派重置为关,落地立刻重派(它自己会验营地/冷却)
     } else {
-      rt.badCh.set(target, now + 600000);
-      if (now - rt.lastBadLog > 600000) { rt.lastBadLog = now; log('切图去' + nameOf(target) + '被游戏拒绝(可能主线任务没到),10 分钟内不试这张'); }
+      // v6.12.8:实测天亮切火山被拒后拉黑 10 分钟,连挡后面约 4 个天亮窗口整窗没轮换。拉黑改 70 秒(<一昼夜 155 秒):同一窗口不重试,下个天亮/天黑前还能再试;拒绝时把诊断打进日志(位置/剩余/canTravel/travelOk),下次被拒能定位原因。
+      rt.badCh.set(target, now + 70000);
+      if (now - rt.lastBadLog > 120000) {
+        rt.lastBadLog = now;
+        let diag = '位置半径 ' + Math.hypot(bot.pos.x, bot.pos.z).toFixed(1) + ' 白天剩 ' + Math.round(st.left) + ' 秒';
+        try { if (typeof g.canTravel === 'function') diag += ' canTravel=' + !!g.canTravel(target); } catch (e) {}
+        try { if (typeof g.travelOk === 'function') diag += ' travelOk=' + !!g.travelOk(target); } catch (e) {}
+        log('切图去' + nameOf(target) + '被游戏拒绝(' + why + ',' + diag + '),70 秒内不试这张');
+      }
     }
   }
   // ---------- 10.7 自动卖钻(v6.8 起,用户授权:每单 0.12 USDT、颗数随市价变、最低单价同价、在架保持 3 单、5 分钟一轮;
@@ -1510,7 +1527,7 @@
     p.style.cssText = 'position:fixed;left:10px;bottom:10px;z-index:99999;width:308px;background:rgba(12,14,20,.92);color:#e8e6df;border:1px solid #b8860b;border-radius:10px;font:12px/1.5 system-ui,sans-serif;padding:8px 10px;box-shadow:0 4px 18px rgba(0,0,0,.5)';
     p.innerHTML =
       '<div id="scb-head" style="display:flex;justify-content:space-between;align-items:center;cursor:move;user-select:none">' +
-      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.12.7</b>' +
+      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.12.8</b>' +
       '<span id="scb-fold" style="cursor:pointer;padding:0 6px;color:#ffd75e">—</span></div>' +
       '<div id="scb-body">' +
       '<button id="scb-btn" style="width:100%;margin:6px 0;padding:6px;background:#b8860b;color:#111;border:0;border-radius:6px;font-weight:700;cursor:pointer">▶ 开始自动挖矿</button>' +
@@ -1548,7 +1565,7 @@
     });
     head.addEventListener('pointerup', () => { drag = null; });
     renderCfgButtons();
-    log('v6.12.7 就绪:进游戏自动开启(点过停止的除外)。');
+    log('v6.12.8 就绪:进游戏自动开启(点过停止的除外)。');
   }
   const CFG_DEFS = [['attack', '⚔攻击'], ['boss', '👹大怪'], ['cycle', '🗺️切图'], ['crate', '📦开箱'], ['quest', '🎯任务'], ['sell', '💰卖钻'], ['relic', '🔮圣物'], ['forge', '🔨升武器'], ['build', '🏠升老家'], ['hire', '👥招募'], ['miners', '⛏派矿工'], ['repair', '🧱修墙']];
   function renderCfgButtons() {
@@ -1610,7 +1627,7 @@
         bot.startedAt = Date.now();
         try { localStorage.setItem('scb_auto', '1'); } catch (e) {}
         if (elBtn) elBtn.textContent = '⏹ 停止';
-        log('Bot v6.12.7 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
+        log('Bot v6.12.8 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
         bot.tickTimer = setInterval(tick, 100);
         decide();
       }

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Suncrown 自动挖矿 Bot
 // @namespace    suncrown-bot
-// @version      6.13.3
+// @version      6.13.4
 // @description  烈日王城自动采集:实时游戏状态直读(无存档滞后)+A*级城门绕行+自动招矿工/弩手/派矿工/修墙/升级+后台保活
 // @match        https://suncrown.tapegame.org/*
 // @run-at       document-start
@@ -10,6 +10,7 @@
 // @downloadURL  https://raw.githubusercontent.com/Cervantesboss/suncrown-bot/main/suncrown-bot.user.js
 // ==/UserScript==
 /*
+ * v6.13.4:回营截止放宽(用户拍板:城堡够强,天黑后 10 秒再回都可以)。挖矿/采集/绕圈的回家判定改按「天黑+10 秒」截止算路程,不再提前十几秒往回赶;打据点可打到天黑后 10 秒再撤,杀速投影按新截止算;在家放行出门放宽到白天剩>15 秒。切图天黑前切回最高章不变(切图只能白天)。
  * v6.13.3:据点估算校准(强打实测:49 秒杀 25/28 只守军、主角血最低 89%,旧估算 754 秒严重偏低,撤退因出发太晚天黑前差 3 只)。改:战斗结束记录实测杀速存 localStorage 供下次估算;出发要求白天剩≥60 秒且天亮只等 3 秒抢早;撤退线放宽(天黑剩<12 秒、打>85 秒、杀速投影留 8 秒)。
  * v6.13.2:用户拍板强打一次峡谷据点(阶 43):估算清场超 70 秒门槛也出发一次,localStorage 记账只强打这一次(刷新不重复),其余阶仍守门槛;强打要求白天剩≥60 秒,撤退线不变(血<55%/天黑/杀速不够立刻撤)。
  * v6.13.1:据点触发修复(实测 10 分钟没触发也没日志):出发窗口太窄(白天剩≥65 秒+天亮跳过 15 秒只剩 10 秒)且评估被家务/大怪忙碌挡在前面。改:先评估候选并日志报拦截原因,出发条件放宽到白天剩≥50 秒、天亮跳过 8 秒。实测确认低章据点已全清,最低未打是峡谷第 1 个(阶 43,推荐战力 355,977),估算清场超 70 秒被门槛挡下。
@@ -111,7 +112,7 @@
  */
 (function () {
   'use strict';
-  const VER = '6.13.3';
+  const VER = '6.13.4';
 
   // ---------- 1. document-start:捕获游戏内部实例(必须赶在游戏初始化前) ----------
   const REFS = (window.__SCB_REFS__ = window.__SCB_REFS__ || { game: null, hud: null, world: null, market: null });
@@ -408,6 +409,12 @@
     const cross = d >= CAMP_R ? 5 : 0;
     return d / 8.64 + cross + 4;
   }
+  // v6.13.4 用户拍板:城堡够强,天黑后 10 秒再回都可以,不用急着赶在天黑前到家
+  function homeDeadline(margin) {
+    const st = bot.state; if (!st) return false;
+    const toDeadline = st.phase === 'day' ? st.left + 10 : st.left - 55; // 夜长 65 秒,天黑后 10 秒=夜里剩 55 秒
+    return toDeadline < homeEta() + (margin || 0);
+  }
   function goHome(why) {
     if (bot.target && bot.target.kind === 'home' && bot.mode === 'go') return;
     setTarget({ id: null, kind: 'home', x: 0, z: 2, r: 2 }, why || '回家');
@@ -449,7 +456,7 @@
       if (bot.mode === 'go' && t && t.kind !== 'home' && t.id != null && !nodeAlive(t)) { bot.target = null; bot.mode = 'idle'; }
       else return;
     }
-    const needHome = st.phase === 'night' || (st.phase === 'day' && st.left < homeEta() + 12) || st.hero.hp < 28;
+    const needHome = homeDeadline(2) || st.hero.hp < 28;
     if (needHome) { goHome(st.phase === 'night' ? '天黑回家' : '提前回家'); return; }
     if (Math.hypot(bot.pos.x, bot.pos.z) < CAMP_R && st.phase === 'day') {
       // 在营地:家务还没干完先干家务;干完必须放行出门(v6.7.1 修复:旧写法无条件回家务,主角白天被困家里)
@@ -1566,7 +1573,7 @@
       const distPost = Math.hypot(rt.x - bot.pos.x, rt.z - bot.pos.z);
       if (rt.phase === 'go') {
         if (g && g.down) { endPostRun(false, '主角倒下'); }
-        else if (st.phase === 'night' || (st.phase === 'day' && st.left < 25)) { endPostRun(false, '天黑在即,还没到据点先回营'); }
+        else if ((st.phase === 'night' && st.left < 55) || (st.phase === 'day' && st.left < 15)) { endPostRun(false, '天黑在即,还没到据点先回营'); }
         else if (Date.now() - rt.startAt > 45000) { endPostRun(false, '去据点路上超时'); }
         else if (distPost < 12) { rt.phase = 'fight'; rt.fightAt = Date.now(); rt.guardHp0 = 0; log('🏳️ 到据点,守军出来了,开打'); }
         else {
@@ -1586,9 +1593,9 @@
         else if (g && g.down) { endPostRun(false, '主角倒下,守军剩 ' + guards.length + ' 只'); }
         else if (rt.guardHp0 > 0 && guardHp <= 0 && fightSec > 5) { endPostRun(true, '守军打光,等服务器确认奖励'); }
         else if (st.hero.hp < (st.maxHp || 100) * 0.55) { endPostRun(false, '主角血掉到 ' + Math.round(st.hero.hp) + ',保命撤退(守军剩 ' + guards.length + ' 只)'); }
-        else if (st.phase === 'night' || (st.phase === 'day' && st.left < 12)) { endPostRun(false, '天黑在即,守军剩 ' + guards.length + ' 只,先回营守夜'); }
+        else if (st.phase === 'night' && st.left < 55) { endPostRun(false, '天黑已过 10 秒,守军剩 ' + guards.length + ' 只,先回营守夜'); }
         else if (fightSec > 85) { endPostRun(false, '打了 ' + Math.round(fightSec) + ' 秒还没打完,守军剩 ' + guards.length + ' 只,撤退'); }
-        else if (fightSec > 12 && rt.guardHp0 > 0 && guardHp > 0 && (rt.guardHp0 - guardHp) / fightSec > 0 && guardHp / ((rt.guardHp0 - guardHp) / fightSec) > st.left - 8) { endPostRun(false, '按当前杀速天黑前打不完,守军剩 ' + guards.length + ' 只,撤退'); }
+        else if (fightSec > 12 && rt.guardHp0 > 0 && guardHp > 0 && (rt.guardHp0 - guardHp) / fightSec > 0 && guardHp / ((rt.guardHp0 - guardHp) / fightSec) > (st.phase === 'day' ? st.left + 10 : st.left - 55) - 8) { endPostRun(false, '按当前杀速天黑前打不完,守军剩 ' + guards.length + ' 只,撤退'); }
         else {
           steerTo(rt.x, rt.z, 2.5, true); // 站据点中心输出,小弟跟随集火
           wantAttack = true;
@@ -1632,7 +1639,7 @@
     } else if (bot.mode === 'gather') {
       const t = bot.target;
       if (!t) { bot.mode = 'idle'; return; }
-      const needHome = st.phase === 'night' || (st.phase === 'day' && st.left < homeEta() + 10) || st.hero.hp < 28;
+      const needHome = homeDeadline(2) || st.hero.hp < 28;
       if (needHome) { releaseAll(); bot.target = null; bot.mode = 'idle'; goHome('采集中到点,回家'); return; }
       const d = Math.hypot(t.x - bot.pos.x, t.z - bot.pos.z);
       if (d > t.r + 2.5) { // 人没真到矿点(位置飘了),走回去
@@ -1652,7 +1659,7 @@
         } else { bot.target = null; bot.mode = 'idle'; bot.modeT = 0; decide(); }
       }
     } else if (bot.mode === 'sweep') {
-      const needHome = st.phase === 'night' || (st.phase === 'day' && st.left < homeEta() + 10) || st.hero.hp < 28;
+      const needHome = homeDeadline(2) || st.hero.hp < 28;
       if (needHome) { releaseAll(); bot.target = null; bot.mode = 'idle'; goHome('绕圈中断,先回家'); return; }
       const p = bot.route[0];
       if (!p || bot.modeT > 6) { releaseAll(); bot.target = null; bot.mode = 'idle'; bot.modeT = 0; decide(); return; }
@@ -1666,7 +1673,7 @@
       if (!bot.busy) {
         if (bot.cfg.repair && st.phase === 'night' && st.shelter && st.shelter.lv > 0 && st.shelter.hp < (st.shelter.max || 1e9) * 0.4 && performance.now() - bot.lastEmerRepair > 20000) { bot.lastEmerRepair = performance.now(); repairWall(); }
         const inDawnDelay = bot.cycleRt.dawnAt && Date.now() - bot.cycleRt.dawnAt < 2000; // v6.12.2:天亮切图延迟 2 秒——天亮后 2 秒内主角待在营地等切图(家务照做),不然 2 秒一到主角已走出营地、切图切不成;2 秒后切完(或切不成)再出门
-        const canGo = st.phase === 'day' && st.left > 25 && st.hero.hp > 45 && !inDawnDelay;
+        const canGo = st.phase === 'day' && st.left > 15 && st.hero.hp > 45 && !inDawnDelay;
         if (canGo) { bot.mode = 'idle'; bot.modeT = 0; decide(); }
       }
     } else { // idle
@@ -1686,7 +1693,7 @@
     p.style.cssText = 'position:fixed;left:10px;bottom:10px;z-index:99999;width:308px;background:rgba(12,14,20,.92);color:#e8e6df;border:1px solid #b8860b;border-radius:10px;font:12px/1.5 system-ui,sans-serif;padding:8px 10px;box-shadow:0 4px 18px rgba(0,0,0,.5)';
     p.innerHTML =
       '<div id="scb-head" style="display:flex;justify-content:space-between;align-items:center;cursor:move;user-select:none">' +
-      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.13.3</b>' +
+      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.13.4</b>' +
       '<span id="scb-fold" style="cursor:pointer;padding:0 6px;color:#ffd75e">—</span></div>' +
       '<div id="scb-body">' +
       '<button id="scb-btn" style="width:100%;margin:6px 0;padding:6px;background:#b8860b;color:#111;border:0;border-radius:6px;font-weight:700;cursor:pointer">▶ 开始自动挖矿</button>' +
@@ -1724,7 +1731,7 @@
     });
     head.addEventListener('pointerup', () => { drag = null; });
     renderCfgButtons();
-    log('v6.13.3 就绪:进游戏自动开启(点过停止的除外)。');
+    log('v6.13.4 就绪:进游戏自动开启(点过停止的除外)。');
   }
   const CFG_DEFS = [['attack', '⚔攻击'], ['boss', '👹大怪'], ['cycle', '🗺️切图'], ['crate', '📦开箱'], ['quest', '🎯任务'], ['post', '🏳️据点'], ['sell', '💰卖钻'], ['relic', '🔮圣物'], ['forge', '🔨升武器'], ['build', '🏠升老家'], ['hire', '👥招募'], ['miners', '⛏派矿工'], ['repair', '🧱修墙']];
   function renderCfgButtons() {
@@ -1786,7 +1793,7 @@
         bot.startedAt = Date.now();
         try { localStorage.setItem('scb_auto', '1'); } catch (e) {}
         if (elBtn) elBtn.textContent = '⏹ 停止';
-        log('Bot v6.13.3 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
+        log('Bot v6.13.4 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
         bot.tickTimer = setInterval(tick, 100);
         decide();
       }

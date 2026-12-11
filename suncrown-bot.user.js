@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Suncrown 自动挖矿 Bot
 // @namespace    suncrown-bot
-// @version      6.12.4
+// @version      6.12.5
 // @description  烈日王城自动采集:实时游戏状态直读(无存档滞后)+A*级城门绕行+自动招矿工/弩手/派矿工/修墙/升级+后台保活
 // @match        https://suncrown.tapegame.org/*
 // @run-at       document-start
@@ -10,6 +10,7 @@
 // @downloadURL  https://raw.githubusercontent.com/Cervantesboss/suncrown-bot/main/suncrown-bot.user.js
 // ==/UserScript==
 /*
+ * v6.12.5:修自动升级有时不生效(用户 2026-12-11 报:自动升级武器这些貌似有时不生效):查源码确诊三处——①锻造武器和升军营没有钻石守卫(第 8 把武器起要钻、军营 4 级起要钻),绑定钻不够时直接烧可交易钻;②钻石看门狗一见家务期间可交易钻减少就把升老家/升武器开关关掉并存盘,但绑定钻是服务器同步的、本地扣款后账面可交易钻会假性减少,看门狗误触发把自动升级关掉;③锻造/军营有老家等级门槛(第 e 把武器要老家 e-1 级、军营 21 级要老家 60 级),升不动也一声不吭。改法:锻造和军营加绑定钻守卫+门槛检查+失败报原因,锻造改连锻 3 次,看门狗改只报警不关开关(守卫在付款前拦,不会烧可交易钻)。注意:升武器开关默认关(用户 v6.1 拍板),要自动锻造须在面板打开;若开关已被看门狗关掉,更新后手动打开一次即可,之后不会再被误关。
  * v6.12.4:修切图不认最新地图(用户 2026-12-11 报:不能自动获取当前最新地图、天黑前朝老地图切):游戏共 16 章(沙漠…火山 50 级解锁、峡谷 58、沼泽 67、海岸 76、雨林 86、月漠 96、冰川 107、遗迹 118、神殿 130、王座 141),老代码把章节表写死只到火山,老家升过 58 解锁峡谷后 Bot 还把火山当最高章,人在峡谷时天黑前被切回火山旧地图。改成直接问游戏 canTravel 探最高两章(含老家等级+主线门槛),解锁新章自动上移,天黑前守最新地图、天亮在最新两张对切;canTravel 不可用时回退到写死的 16 章解锁表。
  * v6.12.3:抢怪全链路最低延迟(用户 2026-12-11 口径:发现就进,优化一切发现抢怪链路):发现端:白天分片快扫 200ms→100ms/扇区(全图约 0.4 秒一圈),扇区数据一回来立刻跑狙击判定(不等下一 tick,省最多 100ms),世界首领快查 5 秒→2 秒;进场端:战后冷却 3 秒→1 秒(普通/世界首领/周期扫描三处),进场验证 5 秒→2 秒(竞技场 1 秒内就开,早放 fightBusy、下一只抢得更快),黄昏守卫 8 秒→3 秒(竞技场内时钟暂停,进场约 1 秒,多抢黄昏怪)。
  * v6.12.2:修天亮切图 2 秒延迟的坑(2026-12-11 实测:v6.12.1 三天天亮都没切成):天亮后主角立刻出门挖矿,不到 1 秒就走出营地,2 秒延迟一到主角已不在营地、切图切不成。改成天亮后 2 秒内主角待在营地等切图(家务照做),2 秒一到切图先切、切完再出门;切不成(被拒)2 秒后也照常出门,不死等。
@@ -103,7 +104,7 @@
  */
 (function () {
   'use strict';
-  const VER = '6.12.4';
+  const VER = '6.12.5';
 
   // ---------- 1. document-start:捕获游戏内部实例(必须赶在游戏初始化前) ----------
   const REFS = (window.__SCB_REFS__ = window.__SCB_REFS__ || { game: null, hud: null, world: null, market: null });
@@ -589,6 +590,21 @@
   async function upgradeBarracks() {
     const g = REFS.game;
     const before = bot.state ? bot.state.barracks : 0;
+    const next = before + 1;
+    // v6.12.5:军营升级有老家等级门槛(2 级要老家 2、3 级要 4、之后 (级-1)*3,如 21 级要老家 60)和钻石成本(4 级起 2*(级-3) 颗);老代码不查不报,升不动也一声不吭,绑定钻不够时还会烧可交易钻触发看门狗。先查门槛和绑定钻,够了才升,不够报原因。
+    const homeNeed = next <= 1 ? 0 : next === 2 ? 2 : next === 3 ? 4 : (next - 1) * 3;
+    if (bot.state && bot.state.shelter.lv < homeNeed) {
+      if (Date.now() - (bot.lastBarracksGateLog || 0) > 600000) { bot.lastBarracksGateLog = Date.now(); log('🏯 军营下一级(' + next + ' 级)要老家 ' + homeNeed + ' 级,现 ' + bot.state.shelter.lv + ' 级,暂不能升'); }
+      return;
+    }
+    const gemCost = next >= 4 ? 2 * (next - 3) : 0;
+    if (gemCost > 0) {
+      const bound = boundGems();
+      if (bound === null || bound < gemCost) {
+        if (Date.now() - (bot.lastBarracksGemLog || 0) > 600000) { bot.lastBarracksGemLog = Date.now(); log('🏯 军营下一级要 ' + gemCost + ' 颗钻,绑定钻 ' + (bound === null ? '读不到' : bound) + ' 不够抵,已跳过(省钻,不动可交易钻)'); }
+        return;
+      }
+    }
     if (bot.live && g && econ(() => g.upgradeBarracks())) {
       await sleep(700); refreshLive();
       if (bot.state && bot.state.barracks > before) { bot.fullBarracksKey = null; log('✅ 军营升级→' + bot.state.barracks + ' 级'); return; }
@@ -602,6 +618,7 @@
         return;
       }
     }
+    if (Date.now() - (bot.lastBarracksFailLog || 0) > 600000) { bot.lastBarracksFailLog = Date.now(); log('🏯 军营升级没成(多半木/石/金不够),攒够再升'); }
   }
   // 绑定钻读取(v6.6.1):绑定钻不能在市场卖(游戏 sell 校验实证),花它不亏可交易钻;只在实时模式读得到,读不到返回 null
   function boundGems() {
@@ -626,26 +643,49 @@
             // v6.6.1:绑定钻够抵成本→照常升级(花的是卖不掉的绑定钻);扣款顺序由看门狗事后验可交易钻兜底
             if (Date.now() - (bot.lastBoundBuildLog || 0) > 600000) { bot.lastBoundBuildLog = Date.now(); log('🏠 升老家花 ' + gemCost + ' 颗绑定钻(卖不掉的那种),可交易钻不动,照常升级'); }
           } else {
-            if (Date.now() - (bot.lastBuildSkipLog || 0) > 600000) { bot.lastBuildSkipLog = Date.now(); log('🏠 升老家下一级要花钻石' + (gemCost > 1 ? '(' + gemCost + ' 颗)' : '') + ',绑定钻不够抵,已跳过(省钻模式)'); }
+            if (Date.now() - (bot.lastBuildSkipLog || 0) > 600000) { bot.lastBuildSkipLog = Date.now(); log('🏠 升老家下一级要 ' + gemCost + ' 颗钻,绑定钻 ' + (bound === null ? '读不到' : bound) + ' 不够抵,已跳过(省钻模式,不动可交易钻)'); }
             break;
           }
         }
       } else if (cur.shelter.lv >= 14) break; // 存档模式读不到成本,14 级起不升,防烧钻
-      const lvB = cur.shelter.lv, wB = cur.hero.w;
+      const lvB = cur.shelter.lv;
       if (!(bot.live && g && econ(() => g.build()))) tapKey('b');
       await sleep(600);
       if (!refreshLive()) await poll();
       if (bot.state && bot.state.shelter.lv > lvB) log('✅ 老家升级→' + bot.state.shelter.lv + ' 级');
-      else break;
+      else {
+        // v6.12.5:升不动报原因,别一声不吭让用户以为自动升级坏了
+        if (Date.now() - (bot.lastBuildFailLog || 0) > 600000) { bot.lastBuildFailLog = Date.now(); log('🏠 老家升级没成(多半木/石/金不够),攒够再升'); }
+        break;
+      }
     }
     // 武器(v6.1:默认关,用户拍板不自动升级武器;面板打开开关才锻造)
-    if (bot.cfg.forge) {
-      const cur = bot.state; if (!cur) return;
+    // v6.12.5:锻造有老家等级门槛(第 e 把要老家 e-1 级,35 把后每把 +3 级)和钻石成本(第 8 把起 floor((e-4)*1.5) 颗);老代码不查门槛、不设钻石守卫、只试一次、失败不报——绑定钻不够时锻造烧可交易钻,触发看门狗把升老家/升武器开关一起关掉,这就是自动升级有时不生效的主因。改成查门槛+绑定钻守卫+连锻 3 次+报原因。
+    if (bot.cfg.forge) for (let i = 0; i < 3; i++) {
+      const cur = bot.state; if (!cur) break;
+      const next = (cur.hero.w || 0) + 1; // 下一把武器的序号(游戏内部编号,显示为第 next+1 把)
+      const homeNeed = next <= 35 ? Math.max(0, next - 1) : 35 + (next - 35) * 3;
+      if (cur.shelter.lv < homeNeed) {
+        if (Date.now() - (bot.lastForgeGateLog || 0) > 600000) { bot.lastForgeGateLog = Date.now(); log('🔨 下一把武器(第 ' + (next + 1) + ' 把)要老家 ' + homeNeed + ' 级,现 ' + cur.shelter.lv + ' 级,暂不能锻造'); }
+        break;
+      }
+      const gemCost = next < 8 ? 0 : next <= 35 ? Math.max(1, Math.floor((next - 4) * 1.5)) : 46 + 2 * (next - 35);
+      if (gemCost > 0) {
+        const bound = boundGems();
+        if (bound === null || bound < gemCost) {
+          if (Date.now() - (bot.lastForgeGemLog || 0) > 600000) { bot.lastForgeGemLog = Date.now(); log('🔨 下一把武器要 ' + gemCost + ' 颗钻,绑定钻 ' + (bound === null ? '读不到' : bound) + ' 不够抵,已跳过(省钻,不动可交易钻)'); }
+          break;
+        }
+      }
       const wB = cur.hero.w;
       if (!(bot.live && g && econ(() => g.forge()))) tapKey('f');
       await sleep(600);
       if (!refreshLive()) await poll();
-      if (bot.state && bot.state.hero.w > wB) log('✅ 武器升级→#' + bot.state.hero.w);
+      if (bot.state && bot.state.hero.w > wB) log('✅ 武器升级→第 ' + (bot.state.hero.w + 1) + ' 把');
+      else {
+        if (Date.now() - (bot.lastForgeFailLog || 0) > 600000) { bot.lastForgeFailLog = Date.now(); log('🔨 武器锻造没成(多半金/石不够),攒够再锻'); }
+        break;
+      }
     }
   }
   async function homeChores() {
@@ -666,14 +706,14 @@
       log('家务干完一趟');
     } catch (e) { log('家务出错:' + e.message); }
     bot.busy = false;
-    // v6.6 钻石看门狗(v6.6.1 改盯可交易钻):家务期间可交易钻变少=有动作在烧真钻,报警并自动关掉升老家/升武器开关止损;只花绑定钻不报警
+    // v6.6 钻石看门狗(v6.6.1 改盯可交易钻;v6.12.5 改只报警不关开关,见下):家务期间可交易钻账面变少就报警留痕;只花绑定钻不报警
     const boundAfter = boundGems();
     const tradableAfter = (bot.state && bot.state.inv && boundAfter !== null) ? bot.state.inv.gem - boundAfter : null;
     const tradableLost = (tradableBefore !== null && tradableAfter !== null) ? tradableBefore - tradableAfter
       : (gemBefore !== null && bot.state && bot.state.inv ? gemBefore - bot.state.inv.gem : 0);
     if (tradableLost > 0) {
-      log('⚠️ 家务期间可交易钻石少了 ' + tradableLost + ' 颗!已自动关掉升老家/升武器开关防继续烧钻');
-      bot.cfg.build = false; bot.cfg.forge = false; saveCfg();
+      // v6.12.5:看门狗改只报警不关开关。老逻辑一见家务期间可交易钻减少就把升老家/升武器开关关掉并存盘——但绑定钻是服务器同步的,本地扣款后 inv.gem 先降、gemBound 后同步,家务结束那一刻账面可交易钻会假性减少;加上锻造/军营此前没钻石守卫真烧过可交易钻,看门狗反复误触发把自动升级关掉,这就是自动升级有时不生效的主因。现在升老家/锻造/军营都有绑定钻守卫在付款前拦住,不会烧可交易钻;这里只报警留痕,不再关开关。
+      log('⚠️ 家务期间可交易钻石账面少了 ' + tradableLost + ' 颗(多半绑定钻同步延迟或挂单占用;升级已有绑定钻守卫,不会烧可交易钻)');
     }
   }
 
@@ -1483,7 +1523,7 @@
     p.style.cssText = 'position:fixed;left:10px;bottom:10px;z-index:99999;width:308px;background:rgba(12,14,20,.92);color:#e8e6df;border:1px solid #b8860b;border-radius:10px;font:12px/1.5 system-ui,sans-serif;padding:8px 10px;box-shadow:0 4px 18px rgba(0,0,0,.5)';
     p.innerHTML =
       '<div id="scb-head" style="display:flex;justify-content:space-between;align-items:center;cursor:move;user-select:none">' +
-      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.12.4</b>' +
+      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.12.5</b>' +
       '<span id="scb-fold" style="cursor:pointer;padding:0 6px;color:#ffd75e">—</span></div>' +
       '<div id="scb-body">' +
       '<button id="scb-btn" style="width:100%;margin:6px 0;padding:6px;background:#b8860b;color:#111;border:0;border-radius:6px;font-weight:700;cursor:pointer">▶ 开始自动挖矿</button>' +
@@ -1521,7 +1561,7 @@
     });
     head.addEventListener('pointerup', () => { drag = null; });
     renderCfgButtons();
-    log('v6.12.4 就绪:进游戏自动开启(点过停止的除外)。');
+    log('v6.12.5 就绪:进游戏自动开启(点过停止的除外)。');
   }
   const CFG_DEFS = [['attack', '⚔攻击'], ['boss', '👹大怪'], ['cycle', '🗺️切图'], ['crate', '📦开箱'], ['quest', '🎯任务'], ['sell', '💰卖钻'], ['relic', '🔮圣物'], ['forge', '🔨升武器'], ['build', '🏠升老家'], ['hire', '👥招募'], ['miners', '⛏派矿工'], ['repair', '🧱修墙']];
   function renderCfgButtons() {
@@ -1583,7 +1623,7 @@
         bot.startedAt = Date.now();
         try { localStorage.setItem('scb_auto', '1'); } catch (e) {}
         if (elBtn) elBtn.textContent = '⏹ 停止';
-        log('Bot v6.12.4 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
+        log('Bot v6.12.5 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
         bot.tickTimer = setInterval(tick, 100);
         decide();
       }

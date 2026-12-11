@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Suncrown 自动挖矿 Bot
 // @namespace    suncrown-bot
-// @version      6.13.1
+// @version      6.13.2
 // @description  烈日王城自动采集:实时游戏状态直读(无存档滞后)+A*级城门绕行+自动招矿工/弩手/派矿工/修墙/升级+后台保活
 // @match        https://suncrown.tapegame.org/*
 // @run-at       document-start
@@ -10,6 +10,7 @@
 // @downloadURL  https://raw.githubusercontent.com/Cervantesboss/suncrown-bot/main/suncrown-bot.user.js
 // ==/UserScript==
 /*
+ * v6.13.2:用户拍板强打一次峡谷据点(阶 43):估算清场超 70 秒门槛也出发一次,localStorage 记账只强打这一次(刷新不重复),其余阶仍守门槛;强打要求白天剩≥60 秒,撤退线不变(血<55%/天黑/杀速不够立刻撤)。
  * v6.13.1:据点触发修复(实测 10 分钟没触发也没日志):出发窗口太窄(白天剩≥65 秒+天亮跳过 15 秒只剩 10 秒)且评估被家务/大怪忙碌挡在前面。改:先评估候选并日志报拦截原因,出发条件放宽到白天剩≥50 秒、天亮跳过 8 秒。实测确认低章据点已全清,最低未打是峡谷第 1 个(阶 43,推荐战力 355,977),估算清场超 70 秒被门槛挡下。
  * v6.13.0:新增自动拿据点(用户令,面板「🏳️据点」开关默认开)。源码核实机制:每章 6 个据点顺序打,主角进 20 格刷守军(阶 t=章*6+序+1,守军数/血/伤随阶涨),跑出 40 格守军重置,打光服务器发金+钻(第 3/6 个给圣物)。打法:营地出发切到最低阶未打据点章节,走到据点中心站桩输出,血<55%/天黑/打太久/杀速不够撤退回营再切回原章;按守军总血与实测 DPS 估算清场>70 秒不打(日志报原因),失败冷却 1 小时。打据点期间不进大怪场不切图,免得守军重置。
  * v6.12.8:实测(2026-12-11 17:57–18:09)天亮切火山被游戏拒绝、拉黑 10 分钟连挡约 4 个天亮窗口整窗没轮换:切图被拒拉黑改 70 秒(下个天亮/天黑前还能试),拒绝日志带诊断(位置半径/白天剩余/canTravel/travelOk)。老家升级失败日志带成本与现有木石金钻,看清卡在哪样材料。
@@ -109,7 +110,7 @@
  */
 (function () {
   'use strict';
-  const VER = '6.13.1';
+  const VER = '6.13.2';
 
   // ---------- 1. document-start:捕获游戏内部实例(必须赶在游戏初始化前) ----------
   const REFS = (window.__SCB_REFS__ = window.__SCB_REFS__ || { game: null, hud: null, world: null, market: null });
@@ -1066,14 +1067,18 @@
     if ((rt.failUntil.get(cand.info.t) || 0) > now) return;
     const dps = Math.max(3000, Math.min(24000, (bot.bossRt.dps || 3960) * 0.8));
     const clearSec = cand.info.totalHp / dps;
-    if (clearSec > 70) {
+    // v6.13.2:用户拍板强打一次峡谷据点(阶 43)试试——估算超门槛也出发一次,localStorage 记账防刷新重复强打;其余阶仍守 70 秒门槛
+    let forceOnce = false;
+    try { forceOnce = cand.info.t === 43 && !localStorage.getItem('scb_post_force43'); } catch (e) {}
+    if (clearSec > 70 && !forceOnce) {
       if (now - rt.lastBlockLog > 600000) { rt.lastBlockLog = now; log('🏳️ 据点:最低未打是' + POST_CH_NAMES[cand.ch] + '第' + (cand.k + 1) + '个(阶' + cand.info.t + ',守军' + cand.info.n + '只总血约' + Math.round(cand.info.totalHp / 1000) + 'k),按现战力估算要打' + Math.round(clearSec) + '秒太久,先不打,等战力涨'); }
       return;
     }
     if (bot.busy || bot.bossRt.fightBusy) return; // 家务/大怪进场中不出发,免得冲突
-    if (st.left < 50) return; // 白天剩太少不出发,免得打一半天黑(撤退线 left<22 兜底)
+    if (st.left < (forceOnce ? 60 : 50)) return; // 白天剩太少不出发,免得打一半天黑(撤退线 left<22 兜底);强打要更长的白天窗口
     if (bot.cycleRt.dawnAt && now - bot.cycleRt.dawnAt < 8000) return; // 天亮窗口先让切图走完
     if (st.hero.hp < (st.maxHp || 100) * 0.85 || st.hero.food < 20) return;
+    if (forceOnce) { try { localStorage.setItem('scb_post_force43', '1'); } catch (e) {} log('🏳️ 强打一次峡谷据点(用户拍板):估算' + Math.round(clearSec) + '秒超门槛也试,血<55%/天黑/杀速不够立刻撤'); }
     startPostRun(cand, clearSec);
   }
   function startPostRun(cand, clearSec) {
@@ -1666,7 +1671,7 @@
     p.style.cssText = 'position:fixed;left:10px;bottom:10px;z-index:99999;width:308px;background:rgba(12,14,20,.92);color:#e8e6df;border:1px solid #b8860b;border-radius:10px;font:12px/1.5 system-ui,sans-serif;padding:8px 10px;box-shadow:0 4px 18px rgba(0,0,0,.5)';
     p.innerHTML =
       '<div id="scb-head" style="display:flex;justify-content:space-between;align-items:center;cursor:move;user-select:none">' +
-      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.13.1</b>' +
+      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.13.2</b>' +
       '<span id="scb-fold" style="cursor:pointer;padding:0 6px;color:#ffd75e">—</span></div>' +
       '<div id="scb-body">' +
       '<button id="scb-btn" style="width:100%;margin:6px 0;padding:6px;background:#b8860b;color:#111;border:0;border-radius:6px;font-weight:700;cursor:pointer">▶ 开始自动挖矿</button>' +
@@ -1704,7 +1709,7 @@
     });
     head.addEventListener('pointerup', () => { drag = null; });
     renderCfgButtons();
-    log('v6.13.1 就绪:进游戏自动开启(点过停止的除外)。');
+    log('v6.13.2 就绪:进游戏自动开启(点过停止的除外)。');
   }
   const CFG_DEFS = [['attack', '⚔攻击'], ['boss', '👹大怪'], ['cycle', '🗺️切图'], ['crate', '📦开箱'], ['quest', '🎯任务'], ['post', '🏳️据点'], ['sell', '💰卖钻'], ['relic', '🔮圣物'], ['forge', '🔨升武器'], ['build', '🏠升老家'], ['hire', '👥招募'], ['miners', '⛏派矿工'], ['repair', '🧱修墙']];
   function renderCfgButtons() {
@@ -1766,7 +1771,7 @@
         bot.startedAt = Date.now();
         try { localStorage.setItem('scb_auto', '1'); } catch (e) {}
         if (elBtn) elBtn.textContent = '⏹ 停止';
-        log('Bot v6.13.1 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
+        log('Bot v6.13.2 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
         bot.tickTimer = setInterval(tick, 100);
         decide();
       }

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Suncrown 自动挖矿 Bot
 // @namespace    suncrown-bot
-// @version      6.12.3
+// @version      6.12.4
 // @description  烈日王城自动采集:实时游戏状态直读(无存档滞后)+A*级城门绕行+自动招矿工/弩手/派矿工/修墙/升级+后台保活
 // @match        https://suncrown.tapegame.org/*
 // @run-at       document-start
@@ -10,6 +10,7 @@
 // @downloadURL  https://raw.githubusercontent.com/Cervantesboss/suncrown-bot/main/suncrown-bot.user.js
 // ==/UserScript==
 /*
+ * v6.12.4:修切图不认最新地图(用户 2026-12-11 报:不能自动获取当前最新地图、天黑前朝老地图切):游戏共 16 章(沙漠…火山 50 级解锁、峡谷 58、沼泽 67、海岸 76、雨林 86、月漠 96、冰川 107、遗迹 118、神殿 130、王座 141),老代码把章节表写死只到火山,老家升过 58 解锁峡谷后 Bot 还把火山当最高章,人在峡谷时天黑前被切回火山旧地图。改成直接问游戏 canTravel 探最高两章(含老家等级+主线门槛),解锁新章自动上移,天黑前守最新地图、天亮在最新两张对切;canTravel 不可用时回退到写死的 16 章解锁表。
  * v6.12.3:抢怪全链路最低延迟(用户 2026-12-11 口径:发现就进,优化一切发现抢怪链路):发现端:白天分片快扫 200ms→100ms/扇区(全图约 0.4 秒一圈),扇区数据一回来立刻跑狙击判定(不等下一 tick,省最多 100ms),世界首领快查 5 秒→2 秒;进场端:战后冷却 3 秒→1 秒(普通/世界首领/周期扫描三处),进场验证 5 秒→2 秒(竞技场 1 秒内就开,早放 fightBusy、下一只抢得更快),黄昏守卫 8 秒→3 秒(竞技场内时钟暂停,进场约 1 秒,多抢黄昏怪)。
  * v6.12.2:修天亮切图 2 秒延迟的坑(2026-12-11 实测:v6.12.1 三天天亮都没切成):天亮后主角立刻出门挖矿,不到 1 秒就走出营地,2 秒延迟一到主角已不在营地、切图切不成。改成天亮后 2 秒内主角待在营地等切图(家务照做),2 秒一到切图先切、切完再出门;切不成(被拒)2 秒后也照常出门,不死等。
  * v6.12.0:切图新机制(用户 2026-12-11 口径,只做规则 1 和 3;规则 2 定时切、规则 4 扩到 4 张暂不做):1)黑夜转白天立刻切图(天亮时主角已在营地,立刻切对切的另一张,不管本图还有没有矿);3)天黑前切回收益最大=最高章(白天剩≤25 秒且不在最高章,就切回最高章守夜;天黑前切不拦 left<40)。仍只在最高两章之间对切。
@@ -102,7 +103,7 @@
  */
 (function () {
   'use strict';
-  const VER = '6.12.3';
+  const VER = '6.12.4';
 
   // ---------- 1. document-start:捕获游戏内部实例(必须赶在游戏初始化前) ----------
   const REFS = (window.__SCB_REFS__ = window.__SCB_REFS__ || { game: null, hud: null, world: null, market: null });
@@ -934,12 +935,26 @@
     if (Math.hypot(bot.pos.x, bot.pos.z) >= CAMP_R) return; // 只在营地里切(游戏规定)
     if (st.hero.hp < (st.maxHp || 100) * 0.5) return; // 血太少先在家养好
     if (Date.now() - rt.lastTry < 8000) return;
-    const UNLOCK = [0, 6, 13, 21, 36, 42, 50];
-    const NAMES = ['沙漠', '草地', '戈壁', '城池', '雪原', '盐湖', '火山'];
-    const lv = st.shelter.lv, now = Date.now();
-    const unlocked = UNLOCK.map((u, i) => i).filter(i => lv >= UNLOCK[i]);
-    const top2 = unlocked.slice(-2); // 仍只在已解锁的最高两章之间对切(规则 4 扩到 4 张暂不做,用户 2026-12-11 只让做 1 和 3);老家升级解锁新章后自动上移
-    const best = top2[top2.length - 1]; // 收益最大=最高章(用户 2026-12-11 口径:做 1 3 最高章)
+    const now = Date.now();
+    // v6.12.4:自动获取当前最新地图——直接问游戏 canTravel,不写死章节表。游戏共 16 章(…火山 50 级解锁、峡谷 58、沼泽 67、海岸 76、雨林 86、月漠 96、冰川 107、遗迹 118、神殿 130、王座 141),老表只写到火山,老家升过 58 解锁峡谷后 Bot 还把火山当最高章,人在峡谷时天黑前被切回火山旧地图。canTravel 含老家等级+主线门槛,探到的最高两章就是真能去的最新两张,解锁新章自动上移。
+    const NAMES = ['沙漠', '草地', '戈壁', '城池', '雪原', '盐湖', '火山', '峡谷', '沼泽', '海岸', '雨林', '月漠', '冰川', '遗迹', '神殿', '王座'];
+    const nameOf = i => NAMES[i] || ('第' + (i + 1) + '章');
+    let top2;
+    if (typeof g.canTravel === 'function') {
+      const travelable = [];
+      for (let i = 40; i >= 0 && travelable.length < 2; i--) {
+        let ok = false;
+        try { ok = !!g.canTravel(i); } catch (e) {}
+        if (ok) travelable.push(i);
+      }
+      if (!travelable.length) return;
+      top2 = travelable.slice().reverse(); // [次高, 最高],仍只在最高两章之间对切(规则 4 扩到 4 张暂不做,用户 2026-12-11 只让做 1 和 3)
+    } else {
+      const UNLOCK = [0, 6, 13, 21, 36, 42, 50, 58, 67, 76, 86, 96, 107, 118, 130, 141];
+      top2 = UNLOCK.map((u, i) => i).filter(i => st.shelter.lv >= UNLOCK[i]).slice(-2);
+      if (!top2.length) return;
+    }
+    const best = top2[top2.length - 1]; // 收益最大=最高章=最新地图(用户 2026-12-11 口径:做 1 3 最高章)
     const gemAlive = bot.nodes.some(n => n.kind === 'gem' && n.alive !== false);
     const inDawnWindow = rt.dawnAt && now - rt.dawnAt >= 2000 && now - rt.dawnAt <= 15000; // v6.12.1:天亮后 2 秒才切(不是天亮那一刻就切),窗口到 15 秒
     let target = null, why = '';
@@ -965,13 +980,13 @@
     try { ok = !!(hud && typeof hud.onTravel === 'function' && hud.onTravel(target)); } catch (e) {}
     if (ok && REFS.game && REFS.game.ch === target) {
       if (why === '天亮切图') rt.dawnAt = 0; // 天亮切成了,本轮天亮窗口关闭(失败不关,15 秒内还能补切)
-      log('🗺️ 切图:' + NAMES[fromCh] + '→' + NAMES[target] + '(' + why + '),新图 7 个钻石矿已刷新');
+      log('🗺️ 切图:' + nameOf(fromCh) + '→' + nameOf(target) + '(' + why + '),新图 7 个钻石矿已刷新');
       bot.blacklist.clear(); // 节点 id 跨图重号,旧黑名单作废
       bot.target = null; bot.mode = 'idle'; bot.modeT = 0;
       sendMiners(); // 切图会把外派重置为关,落地立刻重派(它自己会验营地/冷却)
     } else {
       rt.badCh.set(target, now + 600000);
-      if (now - rt.lastBadLog > 600000) { rt.lastBadLog = now; log('切图去' + NAMES[target] + '被游戏拒绝(可能主线任务没到),10 分钟内不试这张'); }
+      if (now - rt.lastBadLog > 600000) { rt.lastBadLog = now; log('切图去' + nameOf(target) + '被游戏拒绝(可能主线任务没到),10 分钟内不试这张'); }
     }
   }
   // ---------- 10.7 自动卖钻(v6.8 起,用户授权:每单 0.12 USDT、颗数随市价变、最低单价同价、在架保持 3 单、5 分钟一轮;
@@ -1468,7 +1483,7 @@
     p.style.cssText = 'position:fixed;left:10px;bottom:10px;z-index:99999;width:308px;background:rgba(12,14,20,.92);color:#e8e6df;border:1px solid #b8860b;border-radius:10px;font:12px/1.5 system-ui,sans-serif;padding:8px 10px;box-shadow:0 4px 18px rgba(0,0,0,.5)';
     p.innerHTML =
       '<div id="scb-head" style="display:flex;justify-content:space-between;align-items:center;cursor:move;user-select:none">' +
-      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.12.3</b>' +
+      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.12.4</b>' +
       '<span id="scb-fold" style="cursor:pointer;padding:0 6px;color:#ffd75e">—</span></div>' +
       '<div id="scb-body">' +
       '<button id="scb-btn" style="width:100%;margin:6px 0;padding:6px;background:#b8860b;color:#111;border:0;border-radius:6px;font-weight:700;cursor:pointer">▶ 开始自动挖矿</button>' +
@@ -1506,7 +1521,7 @@
     });
     head.addEventListener('pointerup', () => { drag = null; });
     renderCfgButtons();
-    log('v6.12.3 就绪:进游戏自动开启(点过停止的除外)。');
+    log('v6.12.4 就绪:进游戏自动开启(点过停止的除外)。');
   }
   const CFG_DEFS = [['attack', '⚔攻击'], ['boss', '👹大怪'], ['cycle', '🗺️切图'], ['crate', '📦开箱'], ['quest', '🎯任务'], ['sell', '💰卖钻'], ['relic', '🔮圣物'], ['forge', '🔨升武器'], ['build', '🏠升老家'], ['hire', '👥招募'], ['miners', '⛏派矿工'], ['repair', '🧱修墙']];
   function renderCfgButtons() {
@@ -1568,7 +1583,7 @@
         bot.startedAt = Date.now();
         try { localStorage.setItem('scb_auto', '1'); } catch (e) {}
         if (elBtn) elBtn.textContent = '⏹ 停止';
-        log('Bot v6.12.3 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
+        log('Bot v6.12.4 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
         bot.tickTimer = setInterval(tick, 100);
         decide();
       }

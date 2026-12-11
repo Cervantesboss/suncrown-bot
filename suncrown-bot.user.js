@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Suncrown 自动挖矿 Bot
 // @namespace    suncrown-bot
-// @version      6.13.2
+// @version      6.13.3
 // @description  烈日王城自动采集:实时游戏状态直读(无存档滞后)+A*级城门绕行+自动招矿工/弩手/派矿工/修墙/升级+后台保活
 // @match        https://suncrown.tapegame.org/*
 // @run-at       document-start
@@ -10,6 +10,7 @@
 // @downloadURL  https://raw.githubusercontent.com/Cervantesboss/suncrown-bot/main/suncrown-bot.user.js
 // ==/UserScript==
 /*
+ * v6.13.3:据点估算校准(强打实测:49 秒杀 25/28 只守军、主角血最低 89%,旧估算 754 秒严重偏低,撤退因出发太晚天黑前差 3 只)。改:战斗结束记录实测杀速存 localStorage 供下次估算;出发要求白天剩≥60 秒且天亮只等 3 秒抢早;撤退线放宽(天黑剩<12 秒、打>85 秒、杀速投影留 8 秒)。
  * v6.13.2:用户拍板强打一次峡谷据点(阶 43):估算清场超 70 秒门槛也出发一次,localStorage 记账只强打这一次(刷新不重复),其余阶仍守门槛;强打要求白天剩≥60 秒,撤退线不变(血<55%/天黑/杀速不够立刻撤)。
  * v6.13.1:据点触发修复(实测 10 分钟没触发也没日志):出发窗口太窄(白天剩≥65 秒+天亮跳过 15 秒只剩 10 秒)且评估被家务/大怪忙碌挡在前面。改:先评估候选并日志报拦截原因,出发条件放宽到白天剩≥50 秒、天亮跳过 8 秒。实测确认低章据点已全清,最低未打是峡谷第 1 个(阶 43,推荐战力 355,977),估算清场超 70 秒被门槛挡下。
  * v6.13.0:新增自动拿据点(用户令,面板「🏳️据点」开关默认开)。源码核实机制:每章 6 个据点顺序打,主角进 20 格刷守军(阶 t=章*6+序+1,守军数/血/伤随阶涨),跑出 40 格守军重置,打光服务器发金+钻(第 3/6 个给圣物)。打法:营地出发切到最低阶未打据点章节,走到据点中心站桩输出,血<55%/天黑/打太久/杀速不够撤退回营再切回原章;按守军总血与实测 DPS 估算清场>70 秒不打(日志报原因),失败冷却 1 小时。打据点期间不进大怪场不切图,免得守军重置。
@@ -110,7 +111,7 @@
  */
 (function () {
   'use strict';
-  const VER = '6.13.2';
+  const VER = '6.13.3';
 
   // ---------- 1. document-start:捕获游戏内部实例(必须赶在游戏初始化前) ----------
   const REFS = (window.__SCB_REFS__ = window.__SCB_REFS__ || { game: null, hud: null, world: null, market: null });
@@ -1065,7 +1066,10 @@
     const cand = postCandidate();
     if (!cand) return;
     if ((rt.failUntil.get(cand.info.t) || 0) > now) return;
-    const dps = Math.max(3000, Math.min(24000, (bot.bossRt.dps || 3960) * 0.8));
+    // v6.13.3:据点实测杀速校准(强打实测 49 秒杀 25/28 只,主角弧形攻击打一群远快于大怪单体 DPS,旧估算 754 秒严重偏低);用实测值估算,没实测过才用大怪 DPS
+    let measured = 0;
+    try { measured = +localStorage.getItem('scb_post_dps') || 0; } catch (e) {}
+    const dps = measured > 0 ? Math.max(3000, measured * 0.8) : Math.max(3000, Math.min(24000, (bot.bossRt.dps || 3960) * 0.8));
     const clearSec = cand.info.totalHp / dps;
     // v6.13.2:用户拍板强打一次峡谷据点(阶 43)试试——估算超门槛也出发一次,localStorage 记账防刷新重复强打;其余阶仍守 70 秒门槛
     let forceOnce = false;
@@ -1075,8 +1079,8 @@
       return;
     }
     if (bot.busy || bot.bossRt.fightBusy) return; // 家务/大怪进场中不出发,免得冲突
-    if (st.left < (forceOnce ? 60 : 50)) return; // 白天剩太少不出发,免得打一半天黑(撤退线 left<22 兜底);强打要更长的白天窗口
-    if (bot.cycleRt.dawnAt && now - bot.cycleRt.dawnAt < 8000) return; // 天亮窗口先让切图走完
+    if (st.left < 60) return; // 白天剩太少不出发:打一趟约需 60 秒,出发太晚天黑前打不完(强打实测教训);撤退线 left<12 兜底
+    if (bot.cycleRt.dawnAt && now - bot.cycleRt.dawnAt < 3000) return; // 天亮先让切图走完(3 秒),据点出发抢早
     if (st.hero.hp < (st.maxHp || 100) * 0.85 || st.hero.food < 20) return;
     if (forceOnce) { try { localStorage.setItem('scb_post_force43', '1'); } catch (e) {} log('🏳️ 强打一次峡谷据点(用户拍板):估算' + Math.round(clearSec) + '秒超门槛也试,血<55%/天黑/杀速不够立刻撤'); }
     startPostRun(cand, clearSec);
@@ -1102,6 +1106,16 @@
   function endPostRun(ok, why) {
     const rt = bot.postRt;
     releaseAll();
+    // v6.13.3:记录实测杀速供下次估算(守军总血减少量/战斗秒数)
+    if (rt.fightAt && rt.guardHp0 > 0) {
+      const sec = (Date.now() - rt.fightAt) / 1000;
+      const dealt = rt.guardHp0 - (rt.lastGuardHp || 0);
+      if (sec > 10 && dealt > 0) {
+        const measured = Math.round(dealt / sec);
+        try { localStorage.setItem('scb_post_dps', String(measured)); } catch (e) {}
+        log('🏳️ 据点实测杀速约 ' + measured + ' 血/秒,已记下供下次估算');
+      }
+    }
     if (!ok) rt.failUntil.set(rt.tier, Date.now() + 3600000); // 失败冷却 1 小时,防死循环送死
     if (why) log('🏳️ 据点' + (ok ? '完成' : '撤退') + ':' + why);
     rt.phase = 'return'; rt.startAt = Date.now();
@@ -1566,14 +1580,15 @@
         const guards = g && Array.isArray(g.enemies) ? g.enemies.filter(e => e && e.post === rt.k && e.hp > 0) : [];
         const guardHp = guards.reduce((a, e) => a + e.hp, 0);
         if (guardHp > rt.guardHp0) rt.guardHp0 = guardHp;
+        rt.lastGuardHp = guardHp;
         const fightSec = (Date.now() - rt.fightAt) / 1000;
         if (taken) { endPostRun(true, POST_CH_NAMES[rt.ch] + '第' + (rt.k + 1) + '个据点拿下,奖励约金' + rt.reward.gold + '+钻' + rt.reward.gem + ((rt.k === 2 || rt.k === 5) ? '+圣物' : '')); }
         else if (g && g.down) { endPostRun(false, '主角倒下,守军剩 ' + guards.length + ' 只'); }
         else if (rt.guardHp0 > 0 && guardHp <= 0 && fightSec > 5) { endPostRun(true, '守军打光,等服务器确认奖励'); }
         else if (st.hero.hp < (st.maxHp || 100) * 0.55) { endPostRun(false, '主角血掉到 ' + Math.round(st.hero.hp) + ',保命撤退(守军剩 ' + guards.length + ' 只)'); }
-        else if (st.phase === 'night' || (st.phase === 'day' && st.left < 22)) { endPostRun(false, '天黑在即,守军剩 ' + guards.length + ' 只,先回营守夜'); }
-        else if (fightSec > 75) { endPostRun(false, '打了 ' + Math.round(fightSec) + ' 秒还没打完,守军剩 ' + guards.length + ' 只,撤退'); }
-        else if (fightSec > 12 && rt.guardHp0 > 0 && guardHp > 0 && (rt.guardHp0 - guardHp) / fightSec > 0 && guardHp / ((rt.guardHp0 - guardHp) / fightSec) > st.left - 18) { endPostRun(false, '按当前杀速天黑前打不完,守军剩 ' + guards.length + ' 只,撤退'); }
+        else if (st.phase === 'night' || (st.phase === 'day' && st.left < 12)) { endPostRun(false, '天黑在即,守军剩 ' + guards.length + ' 只,先回营守夜'); }
+        else if (fightSec > 85) { endPostRun(false, '打了 ' + Math.round(fightSec) + ' 秒还没打完,守军剩 ' + guards.length + ' 只,撤退'); }
+        else if (fightSec > 12 && rt.guardHp0 > 0 && guardHp > 0 && (rt.guardHp0 - guardHp) / fightSec > 0 && guardHp / ((rt.guardHp0 - guardHp) / fightSec) > st.left - 8) { endPostRun(false, '按当前杀速天黑前打不完,守军剩 ' + guards.length + ' 只,撤退'); }
         else {
           steerTo(rt.x, rt.z, 2.5, true); // 站据点中心输出,小弟跟随集火
           wantAttack = true;
@@ -1671,7 +1686,7 @@
     p.style.cssText = 'position:fixed;left:10px;bottom:10px;z-index:99999;width:308px;background:rgba(12,14,20,.92);color:#e8e6df;border:1px solid #b8860b;border-radius:10px;font:12px/1.5 system-ui,sans-serif;padding:8px 10px;box-shadow:0 4px 18px rgba(0,0,0,.5)';
     p.innerHTML =
       '<div id="scb-head" style="display:flex;justify-content:space-between;align-items:center;cursor:move;user-select:none">' +
-      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.13.2</b>' +
+      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.13.3</b>' +
       '<span id="scb-fold" style="cursor:pointer;padding:0 6px;color:#ffd75e">—</span></div>' +
       '<div id="scb-body">' +
       '<button id="scb-btn" style="width:100%;margin:6px 0;padding:6px;background:#b8860b;color:#111;border:0;border-radius:6px;font-weight:700;cursor:pointer">▶ 开始自动挖矿</button>' +
@@ -1709,7 +1724,7 @@
     });
     head.addEventListener('pointerup', () => { drag = null; });
     renderCfgButtons();
-    log('v6.13.2 就绪:进游戏自动开启(点过停止的除外)。');
+    log('v6.13.3 就绪:进游戏自动开启(点过停止的除外)。');
   }
   const CFG_DEFS = [['attack', '⚔攻击'], ['boss', '👹大怪'], ['cycle', '🗺️切图'], ['crate', '📦开箱'], ['quest', '🎯任务'], ['post', '🏳️据点'], ['sell', '💰卖钻'], ['relic', '🔮圣物'], ['forge', '🔨升武器'], ['build', '🏠升老家'], ['hire', '👥招募'], ['miners', '⛏派矿工'], ['repair', '🧱修墙']];
   function renderCfgButtons() {
@@ -1771,7 +1786,7 @@
         bot.startedAt = Date.now();
         try { localStorage.setItem('scb_auto', '1'); } catch (e) {}
         if (elBtn) elBtn.textContent = '⏹ 停止';
-        log('Bot v6.13.2 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
+        log('Bot v6.13.3 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
         bot.tickTimer = setInterval(tick, 100);
         decide();
       }

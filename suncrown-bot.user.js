@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Suncrown 自动挖矿 Bot
 // @namespace    suncrown-bot
-// @version      6.12.2
+// @version      6.12.3
 // @description  烈日王城自动采集:实时游戏状态直读(无存档滞后)+A*级城门绕行+自动招矿工/弩手/派矿工/修墙/升级+后台保活
 // @match        https://suncrown.tapegame.org/*
 // @run-at       document-start
@@ -10,6 +10,7 @@
 // @downloadURL  https://raw.githubusercontent.com/Cervantesboss/suncrown-bot/main/suncrown-bot.user.js
 // ==/UserScript==
 /*
+ * v6.12.3:抢怪全链路最低延迟(用户 2026-12-11 口径:发现就进,优化一切发现抢怪链路):发现端:白天分片快扫 200ms→100ms/扇区(全图约 0.4 秒一圈),扇区数据一回来立刻跑狙击判定(不等下一 tick,省最多 100ms),世界首领快查 5 秒→2 秒;进场端:战后冷却 3 秒→1 秒(普通/世界首领/周期扫描三处),进场验证 5 秒→2 秒(竞技场 1 秒内就开,早放 fightBusy、下一只抢得更快),黄昏守卫 8 秒→3 秒(竞技场内时钟暂停,进场约 1 秒,多抢黄昏怪)。
  * v6.12.2:修天亮切图 2 秒延迟的坑(2026-12-11 实测:v6.12.1 三天天亮都没切成):天亮后主角立刻出门挖矿,不到 1 秒就走出营地,2 秒延迟一到主角已不在营地、切图切不成。改成天亮后 2 秒内主角待在营地等切图(家务照做),2 秒一到切图先切、切完再出门;切不成(被拒)2 秒后也照常出门,不死等。
  * v6.12.0:切图新机制(用户 2026-12-11 口径,只做规则 1 和 3;规则 2 定时切、规则 4 扩到 4 张暂不做):1)黑夜转白天立刻切图(天亮时主角已在营地,立刻切对切的另一张,不管本图还有没有矿);3)天黑前切回收益最大=最高章(白天剩≤25 秒且不在最高章,就切回最高章守夜;天黑前切不拦 left<40)。仍只在最高两章之间对切。
  * v6.11.8:高血怪也不等了(用户 2026-12-11 口径:延迟进场会被高级玩家先秒掉):黄金/补刀/次选区全部取消残血(≤25%)与停手门槛,血≤10 万见怪就进;5 级下仍见怪就进;血>10 万(7 级满血以上)仍不进,按现在 DPS 打不死会超时。
@@ -101,7 +102,7 @@
  */
 (function () {
   'use strict';
-  const VER = '6.12.2';
+  const VER = '6.12.3';
 
   // ---------- 1. document-start:捕获游戏内部实例(必须赶在游戏初始化前) ----------
   const REFS = (window.__SCB_REFS__ = window.__SCB_REFS__ || { game: null, hud: null, world: null, market: null });
@@ -684,12 +685,12 @@
     rt.lastScan = now; rt.scanBusy = true;
     bossScan().catch(() => {}).finally(() => { rt.scanBusy = false; });
   }
-  // 全图分片快扫(v6.4,v6.5.1 调参):白天 200ms 扫一个扇区(全图约 0.8 秒一圈),夜里 2 秒一个备着——大怪要抢,慢了就没了
+  // 全图分片快扫(v6.4,v6.5.1 调参;v6.12.3 白天 200ms→100ms/扇区,全图约 0.4 秒一圈):大怪要抢,慢了就没了
   function bossSweep() {
     const w = worldRef(), rt = bot.bossRt;
     if (!w || rt.sweepBusy) return;
     const now = Date.now();
-    const gap = (bot.state && bot.state.phase === 'day') ? 200 : 2000;
+    const gap = (bot.state && bot.state.phase === 'day') ? 100 : 2000;
     if (now - rt.lastSweep < gap) return;
     rt.lastSweep = now;
     if (!(w.net && typeof w.net.worldArea === 'function' && typeof w.merge === 'function')) {
@@ -709,6 +710,7 @@
         rt.lastBossCount = all.length;
         if (all.length) log('👹 大地图现有大怪 ' + all.length + ' 只(' + all.map(b => 'Lv' + b.lv).join('/') + ')');
       }
+      if (bot.cfg.boss && bot.live && !bot.busy) instantBossCheck(); // v6.12.3:发现就进——扇区数据一回来立刻跑狙击判定,不等下一 tick(省最多 100ms)
     }).catch(() => {}).finally(() => { rt.sweepBusy = false; });
   }
   // ---------- 10.5b 残血狙击(v6.11):血量追踪 + DPS 自校准 + 狙击判定 ----------
@@ -782,11 +784,11 @@
       return orig(e);
     };
   }
-  // 进场开打(普通大怪,狙击):记次数→调游戏入口→5 秒后验有没有真进场,没进成拉黑 5 分钟
+  // 进场开打(普通大怪,狙击):记次数→调游戏入口→2 秒后验有没有真进场(v6.12.3:原 5 秒),没进成拉黑 5 分钟
   async function tryEnterBoss(b, why) {
     const w = worldRef(), rt = bot.bossRt;
     if (!w || rt.fightBusy) return;
-    if (bot.state && bot.state.phase === 'day' && bot.state.left < 8) return; // v6.11:竞技场内时钟暂停(源码核实),进场本身约 1 秒,剩 8 秒足够
+    if (bot.state && bot.state.phase === 'day' && bot.state.left < 3) return; // v6.12.3:黄昏守卫 8 秒→3 秒
     rt.fightBusy = true;
     rt.currentBossId = b.id; rt.currentBossLv = b.lv || 0; rt.fightStartAt = Date.now(); rt.retreated = false;
     try {
@@ -795,7 +797,7 @@
       log('👹 狙击 Lv' + b.lv + ' 大怪(血 ' + Math.ceil(b.hp) + '/' + Math.ceil(b.max) + ',' + (why || '进场') + ',预计 ' + Math.ceil(b.hp / (rt.dps || 3960)) + ' 秒打完),立刻进场!');
       await w.onBossFight(b);
       rt.lastFightAt = Date.now();
-      await sleep(5000);
+      await sleep(2000); // v6.12.3:进场验证 5 秒→2 秒(竞技场 1 秒内就开,2 秒没开就是没进成);早放 fightBusy,下一只抢得更快
       const g2 = REFS.game;
       if (!g2 || !g2.arena) { rt.failIds.set(b.id, Date.now()); rt.currentBossId = null; log('大怪没进成场(可能被抢/夜里/次数问题),这只先跳过'); }
     } catch (e) { rt.failIds.set(b.id, Date.now()); rt.currentBossId = null; }
@@ -822,8 +824,8 @@
     }
     const bosses = (w.data && Array.isArray(w.data.bosses)) ? w.data.bosses.filter(b => b && b.hp > 0) : [];
     if (!bosses.length) return;
-    if (st.phase !== 'day' || st.left < 8 || g.arena || g.down) return; // v6.11:竞技场内时钟暂停,剩 8 秒够进场
-    if (Date.now() - rt.lastFightAt < 3000) return; // 刚打完一场缓 3 秒
+    if (st.phase !== 'day' || st.left < 3 || g.arena || g.down) return; // v6.12.3:黄昏守卫 8 秒→3 秒(竞技场内时钟暂停,进场约 1 秒,3 秒够了;多抢黄昏怪)
+    if (Date.now() - rt.lastFightAt < 1000) return; // v6.12.3:战后只缓 1 秒(原 3 秒),抢怪最低延迟
     const hit = snipeEval(bosses);
     if (!hit) return;
     log('🎯 狙击条件命中:' + hit.why);
@@ -834,7 +836,7 @@
     const w = worldRef(), rt = bot.bossRt;
     if (!w || rt.wbPollBusy) return;
     const now = Date.now();
-    if (now - rt.lastWbPoll < 5000) return;
+    if (now - rt.lastWbPoll < 2000) return; // v6.12.3:世界首领快查 5 秒→2 秒,早发现早进场
     rt.lastWbPoll = now;
     if (w.net && typeof w.net.api === 'function') {
       rt.wbPollBusy = true;
@@ -859,8 +861,8 @@
     if (!wb || !(wb.hp > 0)) return;
     const left = rt.wbInfo && typeof rt.wbInfo.left === 'number' ? rt.wbInfo.left : null;
     if (left === null || left <= 0) return; // 次数未知等快查(≤5 秒),次数用完不抢
-    if (st.phase !== 'day' || st.left < 8 || g.arena || g.down) return; // v6.11:竞技场内时钟暂停,剩 8 秒够进场
-    if (Date.now() - rt.lastFightAt < 3000) return;
+    if (st.phase !== 'day' || st.left < 3 || g.arena || g.down) return; // v6.12.3:黄昏守卫 8 秒→3 秒
+    if (Date.now() - rt.lastFightAt < 1000) return; // v6.12.3:战后只缓 1 秒
     const f = rt.failIds.get('world'); if (f && Date.now() - f <= 300000) return;
     const allies = (st.squad || []).filter(u => u && u.t !== 'worker' && (u.hp == null || u.hp > 0)).length;
     if (st.hero.hp < (st.maxHp || 100) * 0.7 || allies < 1) return;
@@ -869,14 +871,14 @@
   async function tryEnterWorldBoss(wb, left) {
     const w = worldRef(), rt = bot.bossRt;
     if (!w || rt.fightBusy) return;
-    if (bot.state && bot.state.phase === 'day' && bot.state.left < 8) return; // v6.11:同上,剩 8 秒够进场
+    if (bot.state && bot.state.phase === 'day' && bot.state.left < 3) return; // v6.12.3:黄昏守卫 8 秒→3 秒
     rt.fightBusy = true;
     rt.currentBossId = 'world'; rt.currentBossLv = 0; rt.fightStartAt = Date.now(); rt.retreated = false;
     try {
       log('🐉 世界首领存活(血 ' + Math.ceil(wb.hp) + '/' + Math.ceil(wb.max) + '),今日还剩 ' + left + ' 次,立刻进场抢极品矿!');
       await w.onBossFight({ id: 'world', lv: 0, hp: wb.hp, max: wb.max });
       rt.lastFightAt = Date.now();
-      await sleep(5000);
+      await sleep(2000); // v6.12.3:进场验证 5 秒→2 秒
       const g2 = REFS.game;
       if (!g2 || !g2.arena) { rt.failIds.set('world', Date.now()); rt.currentBossId = null; log('世界首领没进成场,5 分钟后再试'); }
     } catch (e) { rt.failIds.set('world', Date.now()); rt.currentBossId = null; }
@@ -886,8 +888,8 @@
     const g = REFS.game, w = worldRef(), rt = bot.bossRt, st = bot.state;
     if (!g || !w || !st || rt.fightBusy) return;
     const now = Date.now();
-    if (st.phase !== 'day' || st.left < 8 || g.arena || g.down) return; // v6.11:竞技场内时钟暂停,剩 8 秒够进场
-    if (now - rt.lastFightAt < 3000) return; // v6.5.1:战后只缓 3 秒,场上还有怪就接着打下一只
+    if (st.phase !== 'day' || st.left < 3 || g.arena || g.down) return; // v6.12.3:黄昏守卫 8 秒→3 秒
+    if (now - rt.lastFightAt < 1000) return; // v6.12.3:战后只缓 1 秒,场上还有怪就接着打下一只
     // 世界首领(全区共打一只,奖励极品矿+圣物):存活且今日有次数就优先打它
     if (now - rt.lastWbPoll > 60000 && !(rt.failIds.get('world') && now - rt.failIds.get('world') < 300000)) {
       rt.lastWbPoll = now;
@@ -902,7 +904,7 @@
             rt.lastFightAt = now;
             log('🐉 世界首领存活(血 ' + Math.ceil(wb.hp) + '/' + Math.ceil(wb.max) + '),今日还剩 ' + left + ' 次,自动进场抢极品矿!');
             try { await w.onBossFight({ id: 'world', lv: 0, hp: wb.hp, max: wb.max }); } catch (e) { rt.failIds.set('world', Date.now()); }
-            setTimeout(() => { if (REFS.game && !REFS.game.arena) rt.failIds.set('world', Date.now()); }, 5000);
+            setTimeout(() => { if (REFS.game && !REFS.game.arena) rt.failIds.set('world', Date.now()); }, 2000); // v6.12.3:进场验证 5 秒→2 秒
             rt.fightBusy = false;
             return;
           }
@@ -1466,7 +1468,7 @@
     p.style.cssText = 'position:fixed;left:10px;bottom:10px;z-index:99999;width:308px;background:rgba(12,14,20,.92);color:#e8e6df;border:1px solid #b8860b;border-radius:10px;font:12px/1.5 system-ui,sans-serif;padding:8px 10px;box-shadow:0 4px 18px rgba(0,0,0,.5)';
     p.innerHTML =
       '<div id="scb-head" style="display:flex;justify-content:space-between;align-items:center;cursor:move;user-select:none">' +
-      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.12.2</b>' +
+      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.12.3</b>' +
       '<span id="scb-fold" style="cursor:pointer;padding:0 6px;color:#ffd75e">—</span></div>' +
       '<div id="scb-body">' +
       '<button id="scb-btn" style="width:100%;margin:6px 0;padding:6px;background:#b8860b;color:#111;border:0;border-radius:6px;font-weight:700;cursor:pointer">▶ 开始自动挖矿</button>' +
@@ -1504,7 +1506,7 @@
     });
     head.addEventListener('pointerup', () => { drag = null; });
     renderCfgButtons();
-    log('v6.12.2 就绪:进游戏自动开启(点过停止的除外)。');
+    log('v6.12.3 就绪:进游戏自动开启(点过停止的除外)。');
   }
   const CFG_DEFS = [['attack', '⚔攻击'], ['boss', '👹大怪'], ['cycle', '🗺️切图'], ['crate', '📦开箱'], ['quest', '🎯任务'], ['sell', '💰卖钻'], ['relic', '🔮圣物'], ['forge', '🔨升武器'], ['build', '🏠升老家'], ['hire', '👥招募'], ['miners', '⛏派矿工'], ['repair', '🧱修墙']];
   function renderCfgButtons() {
@@ -1566,7 +1568,7 @@
         bot.startedAt = Date.now();
         try { localStorage.setItem('scb_auto', '1'); } catch (e) {}
         if (elBtn) elBtn.textContent = '⏹ 停止';
-        log('Bot v6.12.2 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
+        log('Bot v6.12.3 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
         bot.tickTimer = setInterval(tick, 100);
         decide();
       }

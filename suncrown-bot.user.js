@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Suncrown 自动挖矿 Bot
 // @namespace    suncrown-bot
-// @version      6.13.5
+// @version      6.13.6
 // @description  烈日王城自动采集:实时游戏状态直读(无存档滞后)+A*级城门绕行+自动招矿工/弩手/派矿工/修墙/升级+后台保活
 // @match        https://suncrown.tapegame.org/*
 // @run-at       document-start
@@ -11,6 +11,7 @@
 // ==/UserScript==
 /*
  * v6.13.5:用户拍板再强打一次峡谷据点(换记账键重新武装,只强打一次)。配合 v6.13.3 抢早出发+v6.13.4 天黑后 10 秒撤退,上次差 3 只,这次应能拿下并记下实测杀速。
+ * v6.13.6:用户拍板普通大怪+cut补刀黄昏守卫都改成 1.5 秒(原普通 3 秒、cut 补刀 8 秒)。世界首领仍守 3 秒不动。
  * v6.13.4:回营截止放宽(用户拍板:城堡够强,天黑后 10 秒再回都可以)。挖矿/采集/绕圈的回家判定改按「天黑+10 秒」截止算路程,不再提前十几秒往回赶;打据点可打到天黑后 10 秒再撤,杀速投影按新截止算;在家放行出门放宽到白天剩>15 秒。切图天黑前切回最高章不变(切图只能白天)。
  * v6.13.3:据点估算校准(强打实测:49 秒杀 25/28 只守军、主角血最低 89%,旧估算 754 秒严重偏低,撤退因出发太晚天黑前差 3 只)。改:战斗结束记录实测杀速存 localStorage 供下次估算;出发要求白天剩≥60 秒且天亮只等 3 秒抢早;撤退线放宽(天黑剩<12 秒、打>85 秒、杀速投影留 8 秒)。
  * v6.13.2:用户拍板强打一次峡谷据点(阶 43):估算清场超 70 秒门槛也出发一次,localStorage 记账只强打这一次(刷新不重复),其余阶仍守门槛;强打要求白天剩≥60 秒,撤退线不变(血<55%/天黑/杀速不够立刻撤)。
@@ -113,7 +114,7 @@
  */
 (function () {
   'use strict';
-  const VER = '6.13.5';
+  const VER = '6.13.6';
 
   // ---------- 1. document-start:捕获游戏内部实例(必须赶在游戏初始化前) ----------
   const REFS = (window.__SCB_REFS__ = window.__SCB_REFS__ || { game: null, hud: null, world: null, market: null });
@@ -739,8 +740,8 @@
     const now = Date.now();
     const gap = (bot.state && bot.state.phase === 'day') ? 100 : 2000;
     if (now - rt.lastSweep < gap) return;
-    // v6.12.7(Neon 审查):不可能进场时跳过扫描请求(进场中/战后 1 秒冷却/黄昏剩<3 秒),不增加发现延迟;条件一解除下一 tick 立刻扫
-    if (rt.fightBusy || now - rt.lastFightAt < 1000 || (bot.state && bot.state.phase === 'day' && bot.state.left < 3)) return;
+    // v6.12.7(Neon 审查):不可能进场时跳过扫描请求(进场中/战后 1 秒冷却/黄昏剩<1.5 秒),不增加发现延迟;条件一解除下一 tick 立刻扫
+    if (rt.fightBusy || now - rt.lastFightAt < 1000 || (bot.state && bot.state.phase === 'day' && bot.state.left < 1.5)) return;
     // v6.12.7(Neon 审查):拉黑/次数 Map 定期清过期,防 24 小时长跑膨胀(判定处本就忽略过期,这里只回收内存)
     if (now - (rt.lastMapClean || 0) > 600000) {
       rt.lastMapClean = now;
@@ -843,7 +844,7 @@
   async function tryEnterBoss(b, why) {
     const w = worldRef(), rt = bot.bossRt;
     if (!w || rt.fightBusy) return;
-    if (bot.state && bot.state.phase === 'day' && bot.state.left < 3) return; // v6.12.3:黄昏守卫 8 秒→3 秒
+    if (bot.state && bot.state.phase === 'day' && bot.state.left < 1.5) return; // v6.13.6:黄昏守卫 3 秒→1.5 秒(普通大怪)
     rt.fightBusy = true;
     rt.currentBossId = b.id; rt.currentBossLv = b.lv || 0; rt.fightStartAt = Date.now(); rt.retreated = false;
     try {
@@ -867,7 +868,7 @@
       const cr = rt.cutRetry;
       if (Date.now() - cr.at >= 200) {
         rt.cutRetry = null;
-        if (st.phase === 'day' && st.left >= 8 && !g.arena && !g.down) {
+        if (st.phase === 'day' && st.left >= 1.5 && !g.arena && !g.down) {
           const b = (w.data && Array.isArray(w.data.bosses)) ? w.data.bosses.find(x => x && x.id === cr.id && x.hp > 0) : null;
           if (b) {
             if (b.hp > 100000) { log('✂️ 补刀目标血量已回升到 ' + Math.ceil(b.hp) + ',放弃补刀'); }
@@ -879,7 +880,7 @@
     }
     const bosses = (w.data && Array.isArray(w.data.bosses)) ? w.data.bosses.filter(b => b && b.hp > 0) : [];
     if (!bosses.length) return;
-    if (st.phase !== 'day' || st.left < 3 || g.arena || g.down) return; // v6.12.3:黄昏守卫 8 秒→3 秒(竞技场内时钟暂停,进场约 1 秒,3 秒够了;多抢黄昏怪)
+    if (st.phase !== 'day' || st.left < 1.5 || g.arena || g.down) return; // v6.13.6:黄昏守卫 3 秒→1.5 秒(普通大怪,竞技场内时钟暂停)
     if (Date.now() - rt.lastFightAt < 1000) return; // v6.12.3:战后只缓 1 秒(原 3 秒),抢怪最低延迟
     const hit = snipeEval(bosses);
     if (!hit) return;
@@ -928,7 +929,7 @@
   async function tryEnterWorldBoss(wb, left) {
     const w = worldRef(), rt = bot.bossRt;
     if (!w || rt.fightBusy) return;
-    if (bot.state && bot.state.phase === 'day' && bot.state.left < 3) return; // v6.12.3:黄昏守卫 8 秒→3 秒
+    if (bot.state && bot.state.phase === 'day' && bot.state.left < 3) return; // v6.12.3:黄昏守卫 8 秒→3 秒(世界首领)
     rt.fightBusy = true;
     rt.currentBossId = 'world'; rt.currentBossLv = 0; rt.fightStartAt = Date.now(); rt.retreated = false;
     try {
@@ -945,7 +946,7 @@
     const g = REFS.game, w = worldRef(), rt = bot.bossRt, st = bot.state;
     if (!g || !w || !st || rt.fightBusy) return;
     const now = Date.now();
-    if (st.phase !== 'day' || st.left < 3 || g.arena || g.down) return; // v6.12.3:黄昏守卫 8 秒→3 秒
+    if (st.phase !== 'day' || st.left < 1.5 || g.arena || g.down) return; // v6.13.6:黄昏守卫 3 秒→1.5 秒(普通大怪)
     if (now - rt.lastFightAt < 1000) return; // v6.12.3:战后只缓 1 秒,场上还有怪就接着打下一只
     // v6.12.7(Neon 审查):删掉这里重复的世界首领分支——pollWorldBoss(2 秒快查)+instantWorldBoss+tryEnterWorldBoss 已完全覆盖;旧分支进场后立刻释放 fightBusy、2 秒后才验证,有重复进场窗口。世界首领统一只走 tryEnterWorldBoss(进场锁持有到验证完)。
     const bosses = (w.data && Array.isArray(w.data.bosses)) ? w.data.bosses.filter(b => b && b.hp > 0) : [];
@@ -1694,7 +1695,7 @@
     p.style.cssText = 'position:fixed;left:10px;bottom:10px;z-index:99999;width:308px;background:rgba(12,14,20,.92);color:#e8e6df;border:1px solid #b8860b;border-radius:10px;font:12px/1.5 system-ui,sans-serif;padding:8px 10px;box-shadow:0 4px 18px rgba(0,0,0,.5)';
     p.innerHTML =
       '<div id="scb-head" style="display:flex;justify-content:space-between;align-items:center;cursor:move;user-select:none">' +
-      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.13.5</b>' +
+      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.13.6</b>' +
       '<span id="scb-fold" style="cursor:pointer;padding:0 6px;color:#ffd75e">—</span></div>' +
       '<div id="scb-body">' +
       '<button id="scb-btn" style="width:100%;margin:6px 0;padding:6px;background:#b8860b;color:#111;border:0;border-radius:6px;font-weight:700;cursor:pointer">▶ 开始自动挖矿</button>' +
@@ -1732,7 +1733,7 @@
     });
     head.addEventListener('pointerup', () => { drag = null; });
     renderCfgButtons();
-    log('v6.13.5 就绪:进游戏自动开启(点过停止的除外)。');
+    log('v6.13.6 就绪:进游戏自动开启(点过停止的除外)。');
   }
   const CFG_DEFS = [['attack', '⚔攻击'], ['boss', '👹大怪'], ['cycle', '🗺️切图'], ['crate', '📦开箱'], ['quest', '🎯任务'], ['post', '🏳️据点'], ['sell', '💰卖钻'], ['relic', '🔮圣物'], ['forge', '🔨升武器'], ['build', '🏠升老家'], ['hire', '👥招募'], ['miners', '⛏派矿工'], ['repair', '🧱修墙']];
   function renderCfgButtons() {
@@ -1794,7 +1795,7 @@
         bot.startedAt = Date.now();
         try { localStorage.setItem('scb_auto', '1'); } catch (e) {}
         if (elBtn) elBtn.textContent = '⏹ 停止';
-        log('Bot v6.13.5 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
+        log('Bot v6.13.6 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
         bot.tickTimer = setInterval(tick, 100);
         decide();
       }

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Suncrown 自动挖矿 Bot
 // @namespace    suncrown-bot
-// @version      6.13.9
+// @version      6.13.10
 // @description  烈日王城自动采集:实时游戏状态直读(无存档滞后)+A*级城门绕行+自动招矿工/弩手/派矿工/修墙/升级+后台保活
 // @match        https://suncrown.tapegame.org/*
 // @run-at       document-start
@@ -11,6 +11,7 @@
 // ==/UserScript==
 /*
  * v6.13.5:用户拍板再强打一次峡谷据点(换记账键重新武装,只强打一次)。配合 v6.13.3 抢早出发+v6.13.4 天黑后 10 秒撤退,上次差 3 只,这次应能拿下并记下实测杀速。
+ * v6.13.10:切图被拒不再拉黑(用户 2026-12-13 拍板:不要拉黑,1 秒后再试直到成功)。改法:删掉 70 秒拉黑(badCh),切图尝试节流从 8 秒改 1 秒,被拒 1 秒后重试直到切成;拒绝日志仍 2 分钟节流,防 1 秒一次刷屏。
  * v6.13.9:新增「🏠守家」开关(用户 2026-12-13 拍板:根本不需要守家;默认开,保持老行为)。关掉时抛弃守家模式:天黑不回家、夜里也在野外采矿;单图钻石采空就回营等切图,天亮切对切的另一张继续采。改法:守家开关默认开;关时 homeDeadline 不触发回营(血<28 保命撤退保留)、idle 在营地不再进 home 模式、decide() 在营地只做一次轻家务(不修墙)不进 home、野外钻石采空夜里也回营等切图、切图规则 3(天黑前切回最高章守夜)停用、采空切图不再要求白天剩≥40 秒、home 模式放行不再要求白天、forceGoMine 夜里也能叫出门。血<45 时在营地等回血再出门。
  * v6.13.8:补 v6.13.7 实测短板(2026-12-13 19:40–19:46 验证:强制出门触发 1 次,主角出门采了 4 个钻石矿含北边(0,-33),钻石 5 分钟 +14;但前 4 分半主角白白站了两个白天,熔断 60 秒里也没去挖矿)。根因:①看门狗强制出门先把 homeStay 置 false 再调 decide(),decide() 见 homeStay false 又把主角按回 home 干家务,家务 busy 时出不了门;②熔断只停狙击,没人叫主角去挖矿。改法:新增 forceGoMine()(家务算干完,直接选最近钻石矿出发,不走 decide() 的回家务分支);看门狗与大怪熔断都改调它;在家站桩阈值 15 秒→10 秒;家务 busy TTL 180 秒→90 秒(家务合法最长约 56 秒);home 模式每 30 秒打一条待命原因日志(白天剩余/血量/活钻石矿数/busy),下次站桩直接看日志定原因。
  * v6.13.7:修切图不正常+角色卡住不采矿(用户 2026-12-13 报,电脑1实测 19:28 去(0,-33)钻石矿走路超时后主角在家 0,-8 站桩 4 分钟,钻石 3 分钟只涨 7 颗,面板重启也没恢复)。根因三处:①出城寻路只绕南城门,去北边/东边/西边的矿要直穿城墙,主角顶墙 40 秒走路超时;②start() 不重置 mode/target/homeStay/busy,重启后 decide() 在 home 模式直接返回,重启等于没重启;③实时模式没有坐标不动检测,只有走路 40 秒/采集 32 秒超时。改法:出城后目标不在南边时沿墙外弧线(半径 12.5)绕到目标方向再过去,野外到野外直线穿墙时也绕弧线;tick 里加卡住看门狗(走路/回程 12 秒坐标不动就拉黑目标换下一个,在家白天站桩 15 秒就强制出门);start/stop 重置模式/目标/homeStay/busy/据点阶段/进场锁;大怪连续进场失败 3 次就暂停狙击 60 秒先去挖矿。
@@ -117,7 +118,7 @@
  */
 (function () {
   'use strict';
-  const VER = '6.13.9';
+  const VER = '6.13.10';
 
   // ---------- 1. document-start:捕获游戏内部实例(必须赶在游戏初始化前) ----------
   const REFS = (window.__SCB_REFS__ = window.__SCB_REFS__ || { game: null, hud: null, world: null, market: null });
@@ -1025,7 +1026,7 @@
     await tryEnterBoss(hit.b, hit.why + ',预计 ' + hit.killSec.toFixed(1) + ' 秒');
   }
   // ---------- 10.6 切图循环(v6.7:切图刷新全图钻石矿;v6.9.1 起只在已解锁的最高两章之间对切;v6.12.0 加规则 1 天亮立刻切、规则 3 天黑前切回最高章;v6.12.1 天亮切图延迟 2 秒) ----------
-  bot.cycleRt = { lastTry: 0, badCh: new Map(), lastBadLog: 0, prevPhase: null, dawnAt: 0 };
+  bot.cycleRt = { lastTry: 0, lastBadLog: 0, prevPhase: null, dawnAt: 0 };
   function cycleStep() {
     const g = REFS.game, st = bot.state, rt = bot.cycleRt;
     if (!g || !st || g.arena || g.down) return;
@@ -1036,7 +1037,7 @@
     if (st.phase !== 'day') return; // 只能白天切
     if (Math.hypot(bot.pos.x, bot.pos.z) >= CAMP_R) return; // 只在营地里切(游戏规定)
     if (st.hero.hp < (st.maxHp || 100) * 0.5) return; // 血太少先在家养好
-    if (Date.now() - rt.lastTry < 8000) return;
+    if (Date.now() - rt.lastTry < 1000) return; // v6.13.10:切图被拒 1 秒后重试(原 8 秒节流+70 秒拉黑,用户令删掉拉黑)
     const now = Date.now();
     // v6.12.4:自动获取当前最新地图——直接问游戏 canTravel,不写死章节表。游戏共 16 章(…火山 50 级解锁、峡谷 58、沼泽 67、海岸 76、雨林 86、月漠 96、冰川 107、遗迹 118、神殿 130、王座 141),老表只写到火山,老家升过 58 解锁峡谷后 Bot 还把火山当最高章,人在峡谷时天黑前被切回火山旧地图。canTravel 含老家等级+主线门槛,探到的最高两章就是真能去的最新两张,解锁新章自动上移。
     const NAMES = ['沙漠', '草地', '戈壁', '城池', '雪原', '盐湖', '火山', '峡谷', '沼泽', '海岸', '雨林', '月漠', '冰川', '遗迹', '神殿', '王座'];
@@ -1061,21 +1062,21 @@
     const inDawnWindow = rt.dawnAt && now - rt.dawnAt >= 2000 && now - rt.dawnAt <= 15000; // v6.12.1:天亮后 2 秒才切(不是天亮那一刻就切),窗口到 15 秒
     let target = null, why = '';
     // 规则 3:天黑前切回收益最大(最高章)——白天剩≤25 秒且不在最高章,就切回最高章守夜;天黑前切不拦 left<40(守夜不出去,切完就待在营地);v6.13.9:守家关时停用,不用回最高章守夜
-    if (guardOn() && st.left <= 25 && g.ch !== best && !(rt.badCh.get(best) > now)) { target = best; why = '天黑前切回最高章'; }
+    if (guardOn() && st.left <= 25 && g.ch !== best) { target = best; why = '天黑前切回最高章'; }
     // 规则 1:黑夜转白天立刻切图——天亮时主角已在营地,立刻切对切的另一张,不管本图还有没有矿
     else if (inDawnWindow) {
-      const cands = top2.filter(i => i !== g.ch && !(rt.badCh.get(i) > now));
+      const cands = top2.filter(i => i !== g.ch);
       if (cands.length) { target = Math.max.apply(null, cands); why = '天亮切图'; }
     }
     // 原逻辑:本图钻石采空才切(白天剩太少不折腾,回营+再出门来不及)
     else {
       if (guardOn() && st.left < 40) return; // v6.13.9:守家关时不拦——切完夜里也能接着采,不用等白天剩够 40 秒
       if (gemAlive) return; // 本图还有钻石矿:让 decide 带主角出去扫,扫空回来再切
-      const cands = top2.filter(i => i !== g.ch && !(rt.badCh.get(i) > now));
+      const cands = top2.filter(i => i !== g.ch);
       if (!cands.length) return;
       target = Math.max.apply(null, cands); why = '钻石采空切图';
     }
-    if (target == null || target === g.ch || rt.badCh.get(target) > now) return;
+    if (target == null || target === g.ch) return;
     rt.lastTry = now;
     const fromCh = g.ch, hud = REFS.hud;
     let ok = false;
@@ -1087,14 +1088,13 @@
       bot.target = null; bot.mode = 'idle'; bot.modeT = 0;
       sendMiners(); // 切图会把外派重置为关,落地立刻重派(它自己会验营地/冷却)
     } else {
-      // v6.12.8:实测天亮切火山被拒后拉黑 10 分钟,连挡后面约 4 个天亮窗口整窗没轮换。拉黑改 70 秒(<一昼夜 155 秒):同一窗口不重试,下个天亮/天黑前还能再试;拒绝时把诊断打进日志(位置/剩余/canTravel/travelOk),下次被拒能定位原因。
-      rt.badCh.set(target, now + 70000);
+      // v6.13.10:用户令不要拉黑,被拒 1 秒后重试直到成功(节流在 cycleStep 入口的 lastTry 1000ms)。拒绝日志仍 2 分钟节流,防 1 秒一次刷屏;诊断照打(位置/剩余/canTravel/travelOk),下次被拒能定位原因。
       if (now - rt.lastBadLog > 120000) {
         rt.lastBadLog = now;
         let diag = '位置半径 ' + Math.hypot(bot.pos.x, bot.pos.z).toFixed(1) + ' 白天剩 ' + Math.round(st.left) + ' 秒';
         try { if (typeof g.canTravel === 'function') diag += ' canTravel=' + !!g.canTravel(target); } catch (e) {}
         try { if (typeof g.travelOk === 'function') diag += ' travelOk=' + !!g.travelOk(target); } catch (e) {}
-        log('切图去' + nameOf(target) + '被游戏拒绝(' + why + ',' + diag + '),70 秒内不试这张');
+        log('切图去' + nameOf(target) + '被游戏拒绝(' + why + ',' + diag + '),1 秒后重试');
       }
     }
   }
@@ -1801,7 +1801,7 @@
     p.style.cssText = 'position:fixed;left:10px;bottom:10px;z-index:99999;width:308px;background:rgba(12,14,20,.92);color:#e8e6df;border:1px solid #b8860b;border-radius:10px;font:12px/1.5 system-ui,sans-serif;padding:8px 10px;box-shadow:0 4px 18px rgba(0,0,0,.5)';
     p.innerHTML =
       '<div id="scb-head" style="display:flex;justify-content:space-between;align-items:center;cursor:move;user-select:none">' +
-      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.13.9</b>' +
+      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.13.10</b>' +
       '<span id="scb-fold" style="cursor:pointer;padding:0 6px;color:#ffd75e">—</span></div>' +
       '<div id="scb-body">' +
       '<button id="scb-btn" style="width:100%;margin:6px 0;padding:6px;background:#b8860b;color:#111;border:0;border-radius:6px;font-weight:700;cursor:pointer">▶ 开始自动挖矿</button>' +
@@ -1839,7 +1839,7 @@
     });
     head.addEventListener('pointerup', () => { drag = null; });
     renderCfgButtons();
-    log('v6.13.9 就绪:进游戏自动开启(点过停止的除外)。');
+    log('v6.13.10 就绪:进游戏自动开启(点过停止的除外)。');
   }
   const CFG_DEFS = [['attack', '⚔攻击'], ['boss', '👹大怪'], ['cycle', '🗺️切图'], ['crate', '📦开箱'], ['quest', '🎯任务'], ['post', '🏳️据点'], ['sell', '💰卖钻'], ['relic', '🔮圣物'], ['forge', '🔨升武器'], ['build', '🏠升老家'], ['hire', '👥招募'], ['miners', '⛏派矿工'], ['repair', '🧱修墙'], ['guard', '🏠守家']];
   function renderCfgButtons() {
@@ -1907,7 +1907,7 @@
         releaseAll();
         try { localStorage.setItem('scb_auto', '1'); } catch (e) {}
         if (elBtn) elBtn.textContent = '⏹ 停止';
-        log('Bot v6.13.9 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
+        log('Bot v6.13.10 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
         bot.tickTimer = setInterval(tick, 100);
         decide();
       }

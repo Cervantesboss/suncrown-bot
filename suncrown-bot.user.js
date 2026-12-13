@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Suncrown 自动挖矿 Bot
 // @namespace    suncrown-bot
-// @version      6.13.15
+// @version      6.13.16
 // @description  烈日王城自动采集:实时游戏状态直读(无存档滞后)+A*级城门绕行+自动招矿工/弩手/派矿工/修墙/升级+后台保活
 // @match        https://suncrown.tapegame.org/*
 // @run-at       document-start
@@ -11,6 +11,7 @@
 // ==/UserScript==
 /*
  * v6.13.5:用户拍板再强打一次峡谷据点(换记账键重新武装,只强打一次)。配合 v6.13.3 抢早出发+v6.13.4 天黑后 10 秒撤退,上次差 3 只,这次应能拿下并记下实测杀速。
+ * v6.13.16:提速“超越极限”(用户 2026-12-14 令)。①钻石矿采完不绕圈:钻石采完直接进包,绕矿点 3 个点白跑 2-4 秒/矿,采完直接 decide 下一个(金矿/宝箱仍绕圈)。②主角贴矿群走:选钻石矿时附近 14 格内每多 1 个活钻石矿减 3 分(最多 12 分),主角留在矿群里、35 矿工同时啃(矿工只在主角 20 格内才采)。③回退检测:可交易钻无故掉 2-50 颗就打一条 ⚠ 钻石回退日志(挂单一次扣几百颗且 120 秒内有挂单记录的不报,家务花钻另有日志);2026-12-14 01:08 查实大回退是 00:43 测 3x 留下的 t1 标签页在抢号(已关),单会话复测 681→713 净 +32、无弹窗,小回退 -2/-3 疑似服务器 fix.inv 静默纠正。
  * v6.13.15:失焦后人物采矿停摆修复(用户 2026-12-14 令:失焦后矿工照涨、人物不涨)。根因(源码核实):游戏在 window blur 时清空按键集(this.keys.clear()),人物走路/攻击全靠按键,矿工不靠按键所以照常;Bot 的 setKeys 按自己 bot.keys 差分,失焦后永远不再重按,antiDesync 补按键又只在 tick 里跑,而 tick 是页面 setInterval,失焦后被 Chrome 节流到 1 秒甚至 1 分钟。修法两处:(1)Worker 心跳(失焦仍约 100ms)也驱动 tick,去重防与页面定时器双跑;(2)blur 记标志,下个 tick 把按住的键全重按一遍。
  * v6.13.14:疾行可选倍数(用户 2026-12-13 令:2x/3x/4x)。改法:fastWalk 由布尔改数值(0=关,2/3/4=倍数),面板按钮点一下循环换挡 关→2x→3x→4x→关,直接显示当前倍数;旧存档 true/false 自动当 2x/关。
  * v6.13.13:钻石采空直接切(用户 2026-12-13 令:切地图如果不需要回家,钻采完直接切)。源码核实游戏切图要求人在营地(travelOk 含 inCamp),走正常接口必须回家;改法:采空后不等走回去,直接把主角瞬移到营地(0,2)再切,没采空不动;瞬移改坐标,服务端是否校验移速不清楚。
@@ -123,7 +124,7 @@
  */
 (function () {
   'use strict';
-  const VER = '6.13.15';
+  const VER = '6.13.16';
 
   // ---------- 1. document-start:捕获游戏内部实例(必须赶在游戏初始化前) ----------
   const REFS = (window.__SCB_REFS__ = window.__SCB_REFS__ || { game: null, hud: null, world: null, market: null });
@@ -256,6 +257,10 @@
       if (Array.isArray(g.nodes) && g.nodes.length) {
         bot.nodes = g.nodes.map(n => ({ id: n.id, kind: n.kind, x: n.x, z: n.z, r: n.r || RADII[n.kind] || 0.8, alive: !!n.alive }));
       }
+      // v6.13.16 回退检测:可交易钻无故掉 2-50 颗就报(挂单一次扣几百颗且 120 秒内有挂单记录的不报,家务花钻另有日志)
+      const trad = (g.inv && g.inv.gem) || 0;
+      if (typeof bot.lastGem === 'number' && trad < bot.lastGem - 1 && trad >= bot.lastGem - 50 && Date.now() - (bot.lastListAt || 0) > 120000 && Date.now() - (bot.lastRbWarnAt || 0) > 60000) { bot.lastRbWarnAt = Date.now(); log('⚠ 钻石回退:' + bot.lastGem + '→' + trad + '(-' + (bot.lastGem - trad) + '),疑似服务器覆写/另一会话'); }
+      bot.lastGem = trad;
       bot.pos.x = hero.x; bot.pos.z = hero.z;
       bot.live = true;
       return true;
@@ -469,6 +474,8 @@
     const now = Date.now();
     const alive = bot.nodes.filter(n => n.alive !== false && !(bot.blacklist.get(n.id) > now));
     if (!alive.length) return null;
+    // v6.13.16 矿群加分:钻石矿附近 14 格内每多 1 个活钻石矿减 3 分(最多 12 分),主角贴矿群走、35 矿工同时啃(矿工只在主角 20 格内才采)
+    const clusterBonus = n => { let c = 0; for (const m of alive) { if (m !== n && m.kind === 'gem' && Math.hypot(m.x - n.x, m.z - n.z) <= 14) c++; } return Math.min(c, 4) * 3; };
     const food = st.hero.food;
     if (food >= 15) {
       const gems = alive.filter(n => n.kind === 'gem');
@@ -478,7 +485,7 @@
           const boxes = alive.filter(n => (n.kind === 'chest' || n.kind === 'crate') && Math.hypot(n.x - bot.pos.x, n.z - bot.pos.z) <= 8);
           if (boxes.length) { boxes.sort((a, b) => ((a.kind === 'chest' ? 0 : 1) - (b.kind === 'chest' ? 0 : 1)) || (Math.hypot(a.x - bot.pos.x, a.z - bot.pos.z) - Math.hypot(b.x - bot.pos.x, b.z - bot.pos.z))); return boxes[0]; }
         }
-        gems.sort((a, b) => Math.hypot(a.x - bot.pos.x, a.z - bot.pos.z) - Math.hypot(b.x - bot.pos.x, b.z - bot.pos.z));
+        gems.sort((a, b) => (Math.hypot(a.x - bot.pos.x, a.z - bot.pos.z) - clusterBonus(a)) - (Math.hypot(b.x - bot.pos.x, b.z - bot.pos.z) - clusterBonus(b)));
         return gems[0];
       }
     }
@@ -487,7 +494,7 @@
     const BONUS = { gem: 16, chest: 12, gold: 7, crate: 3, tree: 0, rock: 0, palm: 0 };
     let best = null, bestScore = 1e9;
     for (const n of pool) {
-      const score = Math.hypot(n.x - bot.pos.x, n.z - bot.pos.z) - (BONUS[n.kind] || 0);
+      const score = Math.hypot(n.x - bot.pos.x, n.z - bot.pos.z) - (BONUS[n.kind] || 0) - (n.kind === 'gem' ? clusterBonus(n) : 0);
       if (score < bestScore) { bestScore = score; best = n; }
     }
     return best;
@@ -1311,7 +1318,7 @@
             await flushFn();
             await api('/market/list', { method: 'POST', body: { kind: 'gem', token: 'USDT', price: price, qty: qty } });
             await changedFn();
-            onShelf++; repriced = true;
+            onShelf++; repriced = true; bot.lastListAt = Date.now();
             log('💰 改价完成:按全服最低单价 ' + (unitCents / 100).toFixed(4) + ' USDT/颗重新挂出 ' + qty + ' 颗(总价 ' + (price / 100).toFixed(2) + ' USDT)');
           }
         }
@@ -1323,7 +1330,7 @@
         await flushFn();
         await api('/market/list', { method: 'POST', body: { kind: 'gem', token: 'USDT', price: price, qty: qty } });
         await changedFn();
-        made++; need--;
+        made++; need--; bot.lastListAt = Date.now();
         log('💰 已挂出 ' + qty + ' 颗钻石,总价 ' + (price / 100).toFixed(2) + ' USDT(按全服最低单价 ' + (unitCents / 100).toFixed(4) + ' USDT/颗)');
         await sleep(600);
       }
@@ -1790,7 +1797,8 @@
         releaseAll();
         log(dead ? '采完一个:' + (KIND_CN[t.kind] || t.kind) : '采集超时,换下一个');
         if (t.id != null && !dead) bot.blacklist.set(t.id, Date.now() + 20000);
-        if (dead && (t.kind === 'gem' || t.kind === 'gold' || t.kind === 'chest')) {
+        // v6.13.16:钻石直接进包,采完不绕圈捡掉落(省 2-4 秒/矿);金矿/宝箱仍绕圈
+        if (dead && (t.kind === 'gold' || t.kind === 'chest')) {
           bot.route = [0, 2.1, 4.2].map(a => ({ x: t.x + Math.cos(a) * 1.7, z: t.z + Math.sin(a) * 1.7, kind: 'gate' }));
           bot.mode = 'sweep'; bot.modeT = 0; log('绕矿点一圈捡掉落');
         } else { bot.target = null; bot.mode = 'idle'; bot.modeT = 0; decide(); }
@@ -1836,7 +1844,7 @@
     p.style.cssText = 'position:fixed;left:10px;bottom:10px;z-index:99999;width:308px;background:rgba(12,14,20,.92);color:#e8e6df;border:1px solid #b8860b;border-radius:10px;font:12px/1.5 system-ui,sans-serif;padding:8px 10px;box-shadow:0 4px 18px rgba(0,0,0,.5)';
     p.innerHTML =
       '<div id="scb-head" style="display:flex;justify-content:space-between;align-items:center;cursor:move;user-select:none">' +
-      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.13.15</b>' +
+      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.13.16</b>' +
       '<span id="scb-fold" style="cursor:pointer;padding:0 6px;color:#ffd75e">—</span></div>' +
       '<div id="scb-body">' +
       '<button id="scb-btn" style="width:100%;margin:6px 0;padding:6px;background:#b8860b;color:#111;border:0;border-radius:6px;font-weight:700;cursor:pointer">▶ 开始自动挖矿</button>' +
@@ -1952,7 +1960,7 @@
         releaseAll();
         try { localStorage.setItem('scb_auto', '1'); } catch (e) {}
         if (elBtn) elBtn.textContent = '⏹ 停止';
-        log('Bot v6.13.15 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
+        log('Bot v6.13.16 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
         bot.tickTimer = setInterval(tick, 100);
         decide();
       }

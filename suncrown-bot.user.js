@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Suncrown 自动挖矿 Bot
 // @namespace    suncrown-bot
-// @version      6.13.17
+// @version      6.13.18
 // @description  烈日王城自动采集:实时游戏状态直读(无存档滞后)+A*级城门绕行+自动招矿工/弩手/派矿工/修墙/升级+后台保活
 // @match        https://suncrown.tapegame.org/*
 // @run-at       document-start
@@ -11,6 +11,7 @@
 // ==/UserScript==
 /*
  * v6.13.5:用户拍板再强打一次峡谷据点(换记账键重新武装,只强打一次)。配合 v6.13.3 抢早出发+v6.13.4 天黑后 10 秒撤退,上次差 3 只,这次应能拿下并记下实测杀速。
+ * v6.13.18:删大怪熔断(用户 2026-12-14 令:不要熔断,失败继续就行了)。删 bossFailStreak(连败计数+3 次后暂停狙击 60 秒+熔断强制出门)、两处进场失败的调用、instantBossCheck 与周期扫描里的熔断期门禁、bossRt 的 consecFail/snipePauseUntil 字段与启动重置;进场失败只剩同一只怪 5 分钟不重进的黑名单(failIds),失败了继续扫下一只、主角照常挖矿。
  * v6.13.17 特别版:瞬移挖矿+多图切换(用户 2026-12-14 令:直接出特别版尝试一下)。①瞬移挖矿(新开关「🌀瞬移挖矿」默认开):钻石矿直接瞬移到矿点旁(改主角坐标,走路/城门/寻路全跳过),只对钻石矿、距离>5 格时生效;风险是服务器可能按“不可能移动”纠正库存(回退检测会报,实测看净收益)。②多图切换(新开关「🔀多图轮切」默认开):可去章节全列出来按章序轮切(沙漠→草地→…→海岸,低章矿血薄破得快;一轮约 10 章,回到第一章时矿已复活 200 秒),天亮切图与采空切图都切下一章;关掉回退到最高两章对切。③两开关都在面板上,随时可关,不用降版。
  * v6.13.16:提速“超越极限”(用户 2026-12-14 令)。①钻石矿采完不绕圈:钻石采完直接进包,绕矿点 3 个点白跑 2-4 秒/矿,采完直接 decide 下一个(金矿/宝箱仍绕圈)。②主角贴矿群走:选钻石矿时附近 14 格内每多 1 个活钻石矿减 3 分(最多 12 分),主角留在矿群里、35 矿工同时啃(矿工只在主角 20 格内才采)。③回退检测:可交易钻无故掉 2-50 颗就打一条 ⚠ 钻石回退日志(挂单一次扣几百颗且 120 秒内有挂单记录的不报,家务花钻另有日志);2026-12-14 01:08 查实大回退是 00:43 测 3x 留下的 t1 标签页在抢号(已关),单会话复测 681→713 净 +32、无弹窗,小回退 -2/-3 疑似服务器 fix.inv 静默纠正。
  * v6.13.15:失焦后人物采矿停摆修复(用户 2026-12-14 令:失焦后矿工照涨、人物不涨)。根因(源码核实):游戏在 window blur 时清空按键集(this.keys.clear()),人物走路/攻击全靠按键,矿工不靠按键所以照常;Bot 的 setKeys 按自己 bot.keys 差分,失焦后永远不再重按,antiDesync 补按键又只在 tick 里跑,而 tick 是页面 setInterval,失焦后被 Chrome 节流到 1 秒甚至 1 分钟。修法两处:(1)Worker 心跳(失焦仍约 100ms)也驱动 tick,去重防与页面定时器双跑;(2)blur 记标志,下个 tick 把按住的键全重按一遍。
@@ -125,7 +126,7 @@
  */
 (function () {
   'use strict';
-  const VER = '6.13.17';
+  const VER = '6.13.18';
 
   // ---------- 1. document-start:捕获游戏内部实例(必须赶在游戏初始化前) ----------
   const REFS = (window.__SCB_REFS__ = window.__SCB_REFS__ || { game: null, hud: null, world: null, market: null });
@@ -805,7 +806,7 @@
   }
 
   // ---------- 10.5 大怪全自动·残血狙击(v6.11:Gemini Neon 方案+源码核实:1-10 级全打,按实测 DPS 定阈值狙击残血,不再见怪就进;世界首领仍立刻进场打满) ----------
-  bot.bossRt = { lastScan: 0, lastFightAt: 0, lastRefresh: 0, lastWbPoll: 0, scanBusy: false, failIds: new Map(), tries: new Map(), wasArena: false, dealt: 0, lastPopupScan: 0, resultSeenAt: 0, sectorIdx: 0, lastBossCount: -1, lastSkipLog: 0, fightBusy: false, sweepBusy: false, lastSweep: 0, wbPollBusy: false, wbInfo: null, lastWbZeroLog: 0, hpHist: new Map(), dps: 3960, cutRetry: null, currentBossId: null, currentBossLv: 0, lastFightDealt: 0, lastResult: null, retreated: false, consecFail: 0, snipePauseUntil: 0 };
+  bot.bossRt = { lastScan: 0, lastFightAt: 0, lastRefresh: 0, lastWbPoll: 0, scanBusy: false, failIds: new Map(), tries: new Map(), wasArena: false, dealt: 0, lastPopupScan: 0, resultSeenAt: 0, sectorIdx: 0, lastBossCount: -1, lastSkipLog: 0, fightBusy: false, sweepBusy: false, lastSweep: 0, wbPollBusy: false, wbInfo: null, lastWbZeroLog: 0, hpHist: new Map(), dps: 3960, cutRetry: null, currentBossId: null, currentBossLv: 0, lastFightDealt: 0, lastResult: null, retreated: false };
   function worldRef() { const w = REFS.world; return (w && typeof w.onBossFight === 'function') ? w : null; }
   function maybeBossScan() {
     const rt = bot.bossRt, now = Date.now();
@@ -935,20 +936,9 @@
       rt.lastFightAt = Date.now();
       await sleep(2000); // v6.12.3:进场验证 5 秒→2 秒(竞技场 1 秒内就开,2 秒没开就是没进成);早放 fightBusy,下一只抢得更快
       const g2 = REFS.game;
-      if (!g2 || !g2.arena) { rt.failIds.set(b.id, Date.now()); rt.currentBossId = null; log('大怪没进成场(可能被抢/夜里/次数问题),这只先跳过'); bossFailStreak(rt); }
-      else rt.consecFail = 0; // 真进场了,连败清零
-    } catch (e) { rt.failIds.set(b.id, Date.now()); rt.currentBossId = null; bossFailStreak(rt); }
+      if (!g2 || !g2.arena) { rt.failIds.set(b.id, Date.now()); rt.currentBossId = null; log('大怪没进成场(可能被抢/夜里/次数问题),这只先跳过'); }
+    } catch (e) { rt.failIds.set(b.id, Date.now()); rt.currentBossId = null; }
     rt.fightBusy = false;
-  }
-  // v6.13.7 大怪熔断:连续进场失败 3 次就暂停狙击 60 秒先去挖矿,别在“扫→命中→失败→再扫”里空转(2026-12-13 实测 4 分钟全失败,主角站桩不采矿)
-  function bossFailStreak(rt) {
-    rt.consecFail = (rt.consecFail || 0) + 1;
-    if (rt.consecFail >= 3) {
-      rt.consecFail = 0;
-      rt.snipePauseUntil = Date.now() + 60000;
-      log('👹 大怪连续进场失败 3 次,暂停狙击 60 秒先去挖矿');
-      forceGoMine('大怪熔断'); // v6.13.8:光停狙击不够,主角还站在营地里——熔断当场就叫它出门挖矿
-    }
   }
   // 狙击触发(v6.11,每 tick):先处理 cut 补刀,再对当前名单跑狙击判定;不再见新怪就进
   function instantBossCheck() {
@@ -972,7 +962,6 @@
     const bosses = (w.data && Array.isArray(w.data.bosses)) ? w.data.bosses.filter(b => b && b.hp > 0) : [];
     if (!bosses.length) return;
     if (st.phase !== 'day' || st.left < 1.5 || g.arena || g.down) return; // v6.13.6:黄昏守卫 3 秒→1.5 秒(普通大怪,竞技场内时钟暂停)
-    if (rt.snipePauseUntil && Date.now() < rt.snipePauseUntil) return; // v6.13.7 熔断期内不狙击
     if (Date.now() - rt.lastFightAt < 1000) return; // v6.12.3:战后只缓 1 秒(原 3 秒),抢怪最低延迟
     const hit = snipeEval(bosses);
     if (!hit) return;
@@ -1039,7 +1028,6 @@
     if (!g || !w || !st || rt.fightBusy) return;
     const now = Date.now();
     if (st.phase !== 'day' || st.left < 1.5 || g.arena || g.down) return; // v6.13.6:黄昏守卫 3 秒→1.5 秒(普通大怪)
-    if (rt.snipePauseUntil && now < rt.snipePauseUntil) return; // v6.13.7 熔断期内不狙击
     if (now - rt.lastFightAt < 1000) return; // v6.12.3:战后只缓 1 秒,场上还有怪就接着打下一只
     // v6.12.7(Neon 审查):删掉这里重复的世界首领分支——pollWorldBoss(2 秒快查)+instantWorldBoss+tryEnterWorldBoss 已完全覆盖;旧分支进场后立刻释放 fightBusy、2 秒后才验证,有重复进场窗口。世界首领统一只走 tryEnterWorldBoss(进场锁持有到验证完)。
     const bosses = (w.data && Array.isArray(w.data.bosses)) ? w.data.bosses.filter(b => b && b.hp > 0) : [];
@@ -1855,7 +1843,7 @@
     p.style.cssText = 'position:fixed;left:10px;bottom:10px;z-index:99999;width:308px;background:rgba(12,14,20,.92);color:#e8e6df;border:1px solid #b8860b;border-radius:10px;font:12px/1.5 system-ui,sans-serif;padding:8px 10px;box-shadow:0 4px 18px rgba(0,0,0,.5)';
     p.innerHTML =
       '<div id="scb-head" style="display:flex;justify-content:space-between;align-items:center;cursor:move;user-select:none">' +
-      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.13.17</b>' +
+      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.13.18</b>' +
       '<span id="scb-fold" style="cursor:pointer;padding:0 6px;color:#ffd75e">—</span></div>' +
       '<div id="scb-body">' +
       '<button id="scb-btn" style="width:100%;margin:6px 0;padding:6px;background:#b8860b;color:#111;border:0;border-radius:6px;font-weight:700;cursor:pointer">▶ 开始自动挖矿</button>' +
@@ -1966,12 +1954,12 @@
         // v6.13.7:重启必须真复位——旧 start() 不碰 mode/target/homeStay/busy,卡在 home 模式时 decide() 直接返回,重启等于没重启(2026-12-13 实测重启后仍站桩)。据点阶段/进场锁/卡住看门狗一并复位;大怪拉黑与次数保留,免得重启立刻重抢同一只。
         bot.mode = 'idle'; bot.target = null; bot.route = []; bot.homeStay = false;
         bot.busy = false; bot._busySeen_busy = 0; bot.postRt.phase = 'idle';
-        bot.bossRt.fightBusy = false; bot.bossRt.cutRetry = null; bot.bossRt.consecFail = 0; bot.bossRt.snipePauseUntil = 0;
+        bot.bossRt.fightBusy = false; bot.bossRt.cutRetry = null;
         bot.moveDesyncSince = 0; bot.stuckRt = null;
         releaseAll();
         try { localStorage.setItem('scb_auto', '1'); } catch (e) {}
         if (elBtn) elBtn.textContent = '⏹ 停止';
-        log('Bot v6.13.17 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
+        log('Bot v6.13.18 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
         bot.tickTimer = setInterval(tick, 100);
         decide();
       }

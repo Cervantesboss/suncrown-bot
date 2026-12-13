@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Suncrown 自动挖矿 Bot
 // @namespace    suncrown-bot
-// @version      6.13.7
+// @version      6.13.8
 // @description  烈日王城自动采集:实时游戏状态直读(无存档滞后)+A*级城门绕行+自动招矿工/弩手/派矿工/修墙/升级+后台保活
 // @match        https://suncrown.tapegame.org/*
 // @run-at       document-start
@@ -11,6 +11,7 @@
 // ==/UserScript==
 /*
  * v6.13.5:用户拍板再强打一次峡谷据点(换记账键重新武装,只强打一次)。配合 v6.13.3 抢早出发+v6.13.4 天黑后 10 秒撤退,上次差 3 只,这次应能拿下并记下实测杀速。
+ * v6.13.8:补 v6.13.7 实测短板(2026-12-13 19:40–19:46 验证:强制出门触发 1 次,主角出门采了 4 个钻石矿含北边(0,-33),钻石 5 分钟 +14;但前 4 分半主角白白站了两个白天,熔断 60 秒里也没去挖矿)。根因:①看门狗强制出门先把 homeStay 置 false 再调 decide(),decide() 见 homeStay false 又把主角按回 home 干家务,家务 busy 时出不了门;②熔断只停狙击,没人叫主角去挖矿。改法:新增 forceGoMine()(家务算干完,直接选最近钻石矿出发,不走 decide() 的回家务分支);看门狗与大怪熔断都改调它;在家站桩阈值 15 秒→10 秒;家务 busy TTL 180 秒→90 秒(家务合法最长约 56 秒);home 模式每 30 秒打一条待命原因日志(白天剩余/血量/活钻石矿数/busy),下次站桩直接看日志定原因。
  * v6.13.7:修切图不正常+角色卡住不采矿(用户 2026-12-13 报,电脑1实测 19:28 去(0,-33)钻石矿走路超时后主角在家 0,-8 站桩 4 分钟,钻石 3 分钟只涨 7 颗,面板重启也没恢复)。根因三处:①出城寻路只绕南城门,去北边/东边/西边的矿要直穿城墙,主角顶墙 40 秒走路超时;②start() 不重置 mode/target/homeStay/busy,重启后 decide() 在 home 模式直接返回,重启等于没重启;③实时模式没有坐标不动检测,只有走路 40 秒/采集 32 秒超时。改法:出城后目标不在南边时沿墙外弧线(半径 12.5)绕到目标方向再过去,野外到野外直线穿墙时也绕弧线;tick 里加卡住看门狗(走路/回程 12 秒坐标不动就拉黑目标换下一个,在家白天站桩 15 秒就强制出门);start/stop 重置模式/目标/homeStay/busy/据点阶段/进场锁;大怪连续进场失败 3 次就暂停狙击 60 秒先去挖矿。
  * v6.13.6:用户拍板普通大怪+cut补刀黄昏守卫都改成 1.5 秒(原普通 3 秒、cut 补刀 8 秒)。世界首领仍守 3 秒不动。
  * v6.13.4:回营截止放宽(用户拍板:城堡够强,天黑后 10 秒再回都可以)。挖矿/采集/绕圈的回家判定改按「天黑+10 秒」截止算路程,不再提前十几秒往回赶;打据点可打到天黑后 10 秒再撤,杀速投影按新截止算;在家放行出门放宽到白天剩>15 秒。切图天黑前切回最高章不变(切图只能白天)。
@@ -115,7 +116,7 @@
  */
 (function () {
   'use strict';
-  const VER = '6.13.7';
+  const VER = '6.13.8';
 
   // ---------- 1. document-start:捕获游戏内部实例(必须赶在游戏初始化前) ----------
   const REFS = (window.__SCB_REFS__ = window.__SCB_REFS__ || { game: null, hud: null, world: null, market: null });
@@ -498,6 +499,20 @@
     }
     const t = pickTarget();
     if (t) setTarget(t); else goHome('附近没资源了,回家等刷新');
+  }
+  // v6.13.8 强制出门挖矿(看门狗/大怪熔断用):直接选最近钻石矿出发,不走 decide()——decide() 在营地见 homeStay false 会把主角按回 home 干家务,家务 busy 时出不了门,这是 v6.13.7 实测站了两个白天才出门的根因。只在营地、白天、非据点运行时可用。
+  function forceGoMine(reason) {
+    const st = bot.state; if (!st || !bot.running) return false;
+    if (bot.mode === 'post' || bot.postRt.phase !== 'idle') return false;
+    if (Math.hypot(bot.pos.x, bot.pos.z) >= CAMP_R) return false;
+    if (st.phase !== 'day' || st.left <= 20) return false;
+    const t = pickTarget();
+    if (!t) return false;
+    bot.homeStay = true; // 家务早干完了,直接出门,别再回 home
+    bot.mode = 'idle'; bot.modeT = 0;
+    log('⛏ 强制出门挖矿(' + reason + ')');
+    setTarget(t, reason);
+    return true;
   }
 
   // ---------- 9. 矿工外派:实时状态优先,DOM 兜底;K 是 toggle 绝不盲按 ----------
@@ -893,6 +908,7 @@
       rt.consecFail = 0;
       rt.snipePauseUntil = Date.now() + 60000;
       log('👹 大怪连续进场失败 3 次,暂停狙击 60 秒先去挖矿');
+      forceGoMine('大怪熔断'); // v6.13.8:光停狙击不够,主角还站在营地里——熔断当场就叫它出门挖矿
     }
   }
   // 狙击触发(v6.11,每 tick):先处理 cut 补刀,再对当前名单跑狙击判定;不再见新怪就进
@@ -1547,7 +1563,7 @@
     if (dt > 0.5) dt = 0.5; if (dt <= 0) dt = 0.1;
     bot.modeT += dt;
     // v6.12.7(Neon 审查):busy 标志 TTL 自愈兜底——任一标志连续为真超过 TTL 就强制释放,防网络 await 挂死把模块永久卡住(正常路径靠请求超时+finally 释放,这里只兜底)
-    for (const [name, obj, key, ttl] of [['家务', bot, 'busy', 180000], ['卖钻巡检', bot.mktRt, 'busy', 180000], ['圣物巡检', bot.relicRt, 'busy', 180000], ['大怪扫描', bot.bossRt, 'sweepBusy', 10000], ['世界首领快查', bot.bossRt, 'wbPollBusy', 15000], ['大怪进场', bot.bossRt, 'fightBusy', 30000], ['周期扫描', bot.bossRt, 'scanBusy', 30000], ['修墙', bot, 'repairing', 60000]]) {
+    for (const [name, obj, key, ttl] of [['家务', bot, 'busy', 90000], ['卖钻巡检', bot.mktRt, 'busy', 180000], ['圣物巡检', bot.relicRt, 'busy', 180000], ['大怪扫描', bot.bossRt, 'sweepBusy', 10000], ['世界首领快查', bot.bossRt, 'wbPollBusy', 15000], ['大怪进场', bot.bossRt, 'fightBusy', 30000], ['周期扫描', bot.bossRt, 'scanBusy', 30000], ['修墙', bot, 'repairing', 60000]]) { // v6.13.8:家务 TTL 180 秒→90 秒(家务合法最长约 56 秒,卡住别等 3 分钟)
       if (!obj) continue;
       const seenKey = '_busySeen_' + key;
       if (obj[key]) {
@@ -1626,11 +1642,10 @@
             decide();
           }
           sr.x = bot.pos.x; sr.z = bot.pos.z; sr.at = nowW;
-        } else if ((bot.mode === 'home' || bot.mode === 'idle') && inCamp && st.phase === 'day' && st.left > 20 && !bot.busy && idleMs > 15000 && bot.nodes.some(n => n.kind === 'gem' && n.alive !== false && !(bot.blacklist.get(n.id) > nowW))) {
-          log('⚠️ 在家站桩不动 15 秒(白天剩 ' + Math.round(st.left) + ' 秒,本图还有钻石矿),强制出门挖矿');
-          bot.homeStay = false; bot.mode = 'idle'; bot.modeT = 0; bot.target = null;
+        } else if ((bot.mode === 'home' || bot.mode === 'idle') && inCamp && st.phase === 'day' && st.left > 20 && !bot.busy && idleMs > 10000 && bot.nodes.some(n => n.kind === 'gem' && n.alive !== false && !(bot.blacklist.get(n.id) > nowW))) {
+          log('⚠️ 在家站桩不动 10 秒(白天剩 ' + Math.round(st.left) + ' 秒,本图还有钻石矿),强制出门挖矿');
+          forceGoMine('站桩 10 秒'); // v6.13.8:直接强制出门,不走 decide()(decide 会因 homeStay false 又按回 home 干家务)
           sr.x = bot.pos.x; sr.z = bot.pos.z; sr.at = nowW;
-          decide();
         } else if (bot.mode === 'home' && bot.busy && idleMs > 30000 && nowW - sr.logAt > 30000) {
           sr.logAt = nowW;
           log('⚠️ 在家等家务,家务 busy 已卡 ' + Math.round(idleMs / 1000) + ' 秒(180 秒 TTL 会强制释放)');
@@ -1740,6 +1755,12 @@
       if (d <= 0.9) bot.route.shift();
     } else if (bot.mode === 'home') {
       if (!bot.homeStay) { bot.homeStay = true; homeChores(); }
+      // v6.13.8:在家待命每 30 秒报一次原因(白天剩余/血量/活钻石矿数/busy),下次站桩直接看日志定原因,不用猜
+      if (st.phase === 'day' && Date.now() - (bot.lastHomeWhyLog || 0) > 30000) {
+        bot.lastHomeWhyLog = Date.now();
+        const gems = bot.nodes.filter(n => n.kind === 'gem' && n.alive !== false).length;
+        log('🏠 在家待命:白天剩 ' + Math.round(st.left) + ' 秒,血 ' + Math.round(st.hero.hp) + ',本图活钻石矿 ' + gems + ' 个,家务 busy=' + !!bot.busy + ',模式 home');
+      }
       if (st.phase === 'night' || (bot.cfg.attack && !bot.busy)) { setKeys(new Set([' '])); wantAttack = true; } // 夜里反击入侵者;白天按开关一直攻击
       else releaseAll();
       if (!bot.busy) {
@@ -1765,7 +1786,7 @@
     p.style.cssText = 'position:fixed;left:10px;bottom:10px;z-index:99999;width:308px;background:rgba(12,14,20,.92);color:#e8e6df;border:1px solid #b8860b;border-radius:10px;font:12px/1.5 system-ui,sans-serif;padding:8px 10px;box-shadow:0 4px 18px rgba(0,0,0,.5)';
     p.innerHTML =
       '<div id="scb-head" style="display:flex;justify-content:space-between;align-items:center;cursor:move;user-select:none">' +
-      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.13.7</b>' +
+      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.13.8</b>' +
       '<span id="scb-fold" style="cursor:pointer;padding:0 6px;color:#ffd75e">—</span></div>' +
       '<div id="scb-body">' +
       '<button id="scb-btn" style="width:100%;margin:6px 0;padding:6px;background:#b8860b;color:#111;border:0;border-radius:6px;font-weight:700;cursor:pointer">▶ 开始自动挖矿</button>' +
@@ -1803,7 +1824,7 @@
     });
     head.addEventListener('pointerup', () => { drag = null; });
     renderCfgButtons();
-    log('v6.13.7 就绪:进游戏自动开启(点过停止的除外)。');
+    log('v6.13.8 就绪:进游戏自动开启(点过停止的除外)。');
   }
   const CFG_DEFS = [['attack', '⚔攻击'], ['boss', '👹大怪'], ['cycle', '🗺️切图'], ['crate', '📦开箱'], ['quest', '🎯任务'], ['post', '🏳️据点'], ['sell', '💰卖钻'], ['relic', '🔮圣物'], ['forge', '🔨升武器'], ['build', '🏠升老家'], ['hire', '👥招募'], ['miners', '⛏派矿工'], ['repair', '🧱修墙']];
   function renderCfgButtons() {
@@ -1871,7 +1892,7 @@
         releaseAll();
         try { localStorage.setItem('scb_auto', '1'); } catch (e) {}
         if (elBtn) elBtn.textContent = '⏹ 停止';
-        log('Bot v6.13.7 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
+        log('Bot v6.13.8 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
         bot.tickTimer = setInterval(tick, 100);
         decide();
       }

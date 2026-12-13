@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Suncrown 自动挖矿 Bot
 // @namespace    suncrown-bot
-// @version      6.13.14
+// @version      6.13.15
 // @description  烈日王城自动采集:实时游戏状态直读(无存档滞后)+A*级城门绕行+自动招矿工/弩手/派矿工/修墙/升级+后台保活
 // @match        https://suncrown.tapegame.org/*
 // @run-at       document-start
@@ -11,6 +11,7 @@
 // ==/UserScript==
 /*
  * v6.13.5:用户拍板再强打一次峡谷据点(换记账键重新武装,只强打一次)。配合 v6.13.3 抢早出发+v6.13.4 天黑后 10 秒撤退,上次差 3 只,这次应能拿下并记下实测杀速。
+ * v6.13.15:失焦后人物采矿停摆修复(用户 2026-12-14 令:失焦后矿工照涨、人物不涨)。根因(源码核实):游戏在 window blur 时清空按键集(this.keys.clear()),人物走路/攻击全靠按键,矿工不靠按键所以照常;Bot 的 setKeys 按自己 bot.keys 差分,失焦后永远不再重按,antiDesync 补按键又只在 tick 里跑,而 tick 是页面 setInterval,失焦后被 Chrome 节流到 1 秒甚至 1 分钟。修法两处:(1)Worker 心跳(失焦仍约 100ms)也驱动 tick,去重防与页面定时器双跑;(2)blur 记标志,下个 tick 把按住的键全重按一遍。
  * v6.13.14:疾行可选倍数(用户 2026-12-13 令:2x/3x/4x)。改法:fastWalk 由布尔改数值(0=关,2/3/4=倍数),面板按钮点一下循环换挡 关→2x→3x→4x→关,直接显示当前倍数;旧存档 true/false 自动当 2x/关。
  * v6.13.13:钻石采空直接切(用户 2026-12-13 令:切地图如果不需要回家,钻采完直接切)。源码核实游戏切图要求人在营地(travelOk 含 inCamp),走正常接口必须回家;改法:采空后不等走回去,直接把主角瞬移到营地(0,2)再切,没采空不动;瞬移改坐标,服务端是否校验移速不清楚。
  * v6.13.12:跳过黑夜+疾行(用户 2026-12-13 令:跳过黑夜永远白天、人物行走加速)。跳黑夜:tick 里夜里把时钟拨到阶段末,下一帧游戏自己走正常 dawn() 切白天;竞技场/倒地时不动,免得清掉竞技场敌人;代价是夜首领不来了、夜里圣物也没了,换全天白天挖矿。疾行:游戏移速读 cfg.hero.speed(基准 8.64),改成 2 倍,每 tick 重设防游戏重置配置,小弟跟随也用同一速度;开关关掉恢复基准。
@@ -115,14 +116,14 @@
  *   按住空格但攻击冷却早已就绪(atkT<-0.25)→空格脉冲重发。治"按键假死"。
  * - 空格只在真采集/真打怪时按:走路不再按(边走边挥会拖慢移动、放大位置误差,旧版教训)。
  * - 钻石:有活钻石矿就直奔(不限距离);采完钻石/金矿/宝箱绕矿点走一圈捡掉落。
- * - 后台保活三件套保留(伪装可见+rAF 心跳接管+微声音频);Bot 主循环改 setInterval 100ms,不依赖 rAF。
+ * - 后台保活三件套保留(伪装可见+rAF 心跳接管+微声音频);Bot 主循环 setInterval 100ms;v6.13.15 起 Worker 心跳也驱动 tick(失焦时页面定时器被 Chrome 节流,人物采矿全靠 tick 里的 antiDesync 补按键)。
  * - 钩子万一没抓到游戏实例,自动回退旧存档模式(4 秒轮询+推算),功能不缺。
  * v5.7.0:矿工外派常驻监视+营地双判+补派冷却 20 秒。
  * v5.6.0:后台保活三件套。v5.5.0:家务只在 home 干+全程空格(已废)。v5.4.0:自动开启+面板左下+买战士+寻钻。
  */
 (function () {
   'use strict';
-  const VER = '6.13.14';
+  const VER = '6.13.15';
 
   // ---------- 1. document-start:捕获游戏内部实例(必须赶在游戏初始化前) ----------
   const REFS = (window.__SCB_REFS__ = window.__SCB_REFS__ || { game: null, hud: null, world: null, market: null });
@@ -358,6 +359,8 @@
     wk.onmessage = (e) => {
       bot.keepAlive.heartbeatMs = e.data;
       if (performance.now() - bot.keepAlive.lastNativeFrame > 500) flushRaf(performance.now());
+      // v6.13.15:Worker 心跳驱动 Bot 主循环——页面 setInterval 失焦后被 Chrome 节流(1 秒,5 分钟后可到 1 分钟),tick 里的 antiDesync/寻路/采集全慢下来;Worker 心跳失焦时仍约 100ms,拿它顶 tick;按 lastTickMs 去重,焦点时不与页面定时器双跑
+      if (bot.running && performance.now() - (bot.lastTickMs || 0) >= 90) tick();
     };
   } catch (e) {}
   setInterval(() => { if (performance.now() - bot.keepAlive.lastNativeFrame > 500) flushRaf(performance.now()); }, 250);
@@ -376,6 +379,8 @@
     } catch (e) {}
   }
   document.addEventListener('pointerdown', ensureAudio, true);
+  // v6.13.15:游戏在 window blur 时清空按键集(源码核实:this.keys.clear()),Bot 的 setKeys 按自己 bot.keys 差分,失焦后永远不再重按→人物站着不动/不攻击;矿工不靠按键所以照常涨。blur 只记标志,下个 tick(Worker 驱动,约 100ms)立刻把按住的键全重按一遍(游戏的 clear 在同一次 blur 事件里先跑完,重按不会被它清掉)
+  window.addEventListener('blur', () => { bot.keysNeedRepress = true; });
 
   // ---------- 7. 寻路:跨墙绕城门(回城沿墙外弧线,出城直穿门缝) ----------
   function planRoute(tx, tz) {
@@ -1582,6 +1587,11 @@
   }
   function tick() {
     if (!bot.running) return;
+    // v6.13.15:失焦后重按被游戏清空的键(见 blur 监听)
+    if (bot.keysNeedRepress) {
+      bot.keysNeedRepress = false;
+      if (bot.keys.size) { for (const k of Array.from(bot.keys)) { emitKey('keyup', k); emitKey('keydown', k); } log('失焦清键:已重按 ' + bot.keys.size + ' 个键'); }
+    }
     const nowMs = performance.now();
     let dt = (nowMs - (bot.lastTickMs || nowMs)) / 1000;
     bot.lastTickMs = nowMs;
@@ -1826,7 +1836,7 @@
     p.style.cssText = 'position:fixed;left:10px;bottom:10px;z-index:99999;width:308px;background:rgba(12,14,20,.92);color:#e8e6df;border:1px solid #b8860b;border-radius:10px;font:12px/1.5 system-ui,sans-serif;padding:8px 10px;box-shadow:0 4px 18px rgba(0,0,0,.5)';
     p.innerHTML =
       '<div id="scb-head" style="display:flex;justify-content:space-between;align-items:center;cursor:move;user-select:none">' +
-      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.13.14</b>' +
+      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.13.15</b>' +
       '<span id="scb-fold" style="cursor:pointer;padding:0 6px;color:#ffd75e">—</span></div>' +
       '<div id="scb-body">' +
       '<button id="scb-btn" style="width:100%;margin:6px 0;padding:6px;background:#b8860b;color:#111;border:0;border-radius:6px;font-weight:700;cursor:pointer">▶ 开始自动挖矿</button>' +
@@ -1942,7 +1952,7 @@
         releaseAll();
         try { localStorage.setItem('scb_auto', '1'); } catch (e) {}
         if (elBtn) elBtn.textContent = '⏹ 停止';
-        log('Bot v6.13.14 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
+        log('Bot v6.13.15 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
         bot.tickTimer = setInterval(tick, 100);
         decide();
       }

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Suncrown 自动挖矿 Bot
 // @namespace    suncrown-bot
-// @version      6.13.13
+// @version      6.13.14
 // @description  烈日王城自动采集:实时游戏状态直读(无存档滞后)+A*级城门绕行+自动招矿工/弩手/派矿工/修墙/升级+后台保活
 // @match        https://suncrown.tapegame.org/*
 // @run-at       document-start
@@ -11,6 +11,7 @@
 // ==/UserScript==
 /*
  * v6.13.5:用户拍板再强打一次峡谷据点(换记账键重新武装,只强打一次)。配合 v6.13.3 抢早出发+v6.13.4 天黑后 10 秒撤退,上次差 3 只,这次应能拿下并记下实测杀速。
+ * v6.13.14:疾行可选倍数(用户 2026-12-13 令:2x/3x/4x)。改法:fastWalk 由布尔改数值(0=关,2/3/4=倍数),面板按钮点一下循环换挡 关→2x→3x→4x→关,直接显示当前倍数;旧存档 true/false 自动当 2x/关。
  * v6.13.13:钻石采空直接切(用户 2026-12-13 令:切地图如果不需要回家,钻采完直接切)。源码核实游戏切图要求人在营地(travelOk 含 inCamp),走正常接口必须回家;改法:采空后不等走回去,直接把主角瞬移到营地(0,2)再切,没采空不动;瞬移改坐标,服务端是否校验移速不清楚。
  * v6.13.12:跳过黑夜+疾行(用户 2026-12-13 令:跳过黑夜永远白天、人物行走加速)。跳黑夜:tick 里夜里把时钟拨到阶段末,下一帧游戏自己走正常 dawn() 切白天;竞技场/倒地时不动,免得清掉竞技场敌人;代价是夜首领不来了、夜里圣物也没了,换全天白天挖矿。疾行:游戏移速读 cfg.hero.speed(基准 8.64),改成 2 倍,每 tick 重设防游戏重置配置,小弟跟随也用同一速度;开关关掉恢复基准。
  * v6.13.11:天亮切图改死磕到底(用户 2026-12-13 实测:天亮后主角站基地不动也不切图)。根因:天亮窗口只有 2–15 秒,但 cycleStep 在家务 busy 时不跑,家务一趟占 50 多秒直接把窗口占满;且 2 秒等待一过主角就出门挖矿,窗口一过再也不切。改法:①天亮待切标志 dawnPending,天亮后 1 秒就切,不限 15 秒窗口,标志一直挂着、在营地就 1 秒一试直到切成,夜里清标志;②tick 里天亮待切时家务 busy 也不拦 cycleStep,家务进行中只许天亮切图、其他切图等家务干完;③主角天亮待切没切成之前待在营地等(家务照做),60 秒还没切成先出门挖矿,下次回营再切;④据点出发也等天亮切图(待切时 60 秒内不出发)。
@@ -121,7 +122,7 @@
  */
 (function () {
   'use strict';
-  const VER = '6.13.13';
+  const VER = '6.13.14';
 
   // ---------- 1. document-start:捕获游戏内部实例(必须赶在游戏初始化前) ----------
   const REFS = (window.__SCB_REFS__ = window.__SCB_REFS__ || { game: null, hud: null, world: null, market: null });
@@ -204,7 +205,7 @@
     stats: { startInv: null, kills: 0 },
     moKnown: null, fullBarracksKey: null, panel: null, logEl: null, statEl: null,
     startedAt: 0, tickTimer: null, uiTimer: null, lastUiMs: 0,
-    cfg: { attack: true, boss: true, cycle: true, crate: true, quest: true, post: true, sell: true, relic: true, forge: true, build: true, hire: true, miners: true, repair: true, guard: true, skipNight: true, fastWalk: true },
+    cfg: { attack: true, boss: true, cycle: true, crate: true, quest: true, post: true, sell: true, relic: true, forge: true, build: true, hire: true, miners: true, repair: true, guard: true, skipNight: true, fastWalk: 2 },
     keepAlive: { lastNativeFrame: 0, heartbeatMs: 0, audioOn: false, worker: null }
   };
   try { const savedCfg = JSON.parse(localStorage.getItem('scb_cfg') || 'null'); if (savedCfg) Object.assign(bot.cfg, savedCfg); } catch (e) {}
@@ -1645,7 +1646,8 @@
     if (gNow && gNow.cfg && gNow.cfg.hero) {
       try {
         if (bot._baseSpeed == null) bot._baseSpeed = gNow.cfg.hero.speed || 8.64;
-        const want = bot.cfg.fastWalk ? bot._baseSpeed * 2 : bot._baseSpeed;
+        const mul = fastWalkMul();
+        const want = mul > 0 ? bot._baseSpeed * mul : bot._baseSpeed;
         if (gNow.cfg.hero.speed !== want) gNow.cfg.hero.speed = want;
       } catch (e) {}
     }
@@ -1824,7 +1826,7 @@
     p.style.cssText = 'position:fixed;left:10px;bottom:10px;z-index:99999;width:308px;background:rgba(12,14,20,.92);color:#e8e6df;border:1px solid #b8860b;border-radius:10px;font:12px/1.5 system-ui,sans-serif;padding:8px 10px;box-shadow:0 4px 18px rgba(0,0,0,.5)';
     p.innerHTML =
       '<div id="scb-head" style="display:flex;justify-content:space-between;align-items:center;cursor:move;user-select:none">' +
-      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.13.13</b>' +
+      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.13.14</b>' +
       '<span id="scb-fold" style="cursor:pointer;padding:0 6px;color:#ffd75e">—</span></div>' +
       '<div id="scb-body">' +
       '<button id="scb-btn" style="width:100%;margin:6px 0;padding:6px;background:#b8860b;color:#111;border:0;border-radius:6px;font-weight:700;cursor:pointer">▶ 开始自动挖矿</button>' +
@@ -1862,14 +1864,24 @@
     });
     head.addEventListener('pointerup', () => { drag = null; });
     renderCfgButtons();
-    log('v6.13.13 就绪:进游戏自动开启(点过停止的除外)。');
+    log('v6.13.14 就绪:进游戏自动开启(点过停止的除外)。');
   }
   const CFG_DEFS = [['attack', '⚔攻击'], ['boss', '👹大怪'], ['cycle', '🗺️切图'], ['crate', '📦开箱'], ['quest', '🎯任务'], ['post', '🏳️据点'], ['sell', '💰卖钻'], ['relic', '🔮圣物'], ['forge', '🔨升武器'], ['build', '🏠升老家'], ['hire', '👥招募'], ['miners', '⛏派矿工'], ['repair', '🧱修墙'], ['guard', '🏠守家'], ['skipNight', '☀️跳过黑夜'], ['fastWalk', '⚡疾行']];
+  // v6.13.14:疾行倍数(旧存档 true/false 自动当 2x/关)
+  function fastWalkMul() { const v = bot.cfg.fastWalk; return v === true ? 2 : (typeof v === 'number' && v > 0 ? v : 0); }
   function renderCfgButtons() {
     const box = document.getElementById('scb-cfg'); if (!box) return;
     box.innerHTML = '';
     for (const [k, label] of CFG_DEFS) {
       const b = document.createElement('button');
+      if (k === 'fastWalk') { // v6.13.14:疾行点一下循环换挡 关→2x→3x→4x→关,直接显示倍数
+        const m = fastWalkMul();
+        b.textContent = label + (m ? '·' + m + 'x' : '·关');
+        b.style.cssText = 'flex:1 1 30%;padding:3px 0;font-size:11px;border-radius:5px;cursor:pointer;border:1px solid ' + (m ? '#b8860b' : '#555') + ';background:' + (m ? 'rgba(184,134,11,.25)' : 'rgba(255,255,255,.06)') + ';color:' + (m ? '#ffd75e' : '#999');
+        b.addEventListener('click', () => { bot.cfg.fastWalk = m === 0 ? 2 : m === 2 ? 3 : m === 3 ? 4 : 0; saveCfg(); log('开关:' + label + ' → ' + (bot.cfg.fastWalk ? bot.cfg.fastWalk + 'x' : '关')); });
+        box.appendChild(b);
+        continue;
+      }
       const on = !!bot.cfg[k];
       b.textContent = label + (on ? '·开' : '·关');
       b.style.cssText = 'flex:1 1 30%;padding:3px 0;font-size:11px;border-radius:5px;cursor:pointer;border:1px solid ' + (on ? '#b8860b' : '#555') + ';background:' + (on ? 'rgba(184,134,11,.25)' : 'rgba(255,255,255,.06)') + ';color:' + (on ? '#ffd75e' : '#999');
@@ -1930,7 +1942,7 @@
         releaseAll();
         try { localStorage.setItem('scb_auto', '1'); } catch (e) {}
         if (elBtn) elBtn.textContent = '⏹ 停止';
-        log('Bot v6.13.13 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
+        log('Bot v6.13.14 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
         bot.tickTimer = setInterval(tick, 100);
         decide();
       }

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Suncrown 自动挖矿 Bot
 // @namespace    suncrown-bot
-// @version      6.13.11
+// @version      6.13.12
 // @description  烈日王城自动采集:实时游戏状态直读(无存档滞后)+A*级城门绕行+自动招矿工/弩手/派矿工/修墙/升级+后台保活
 // @match        https://suncrown.tapegame.org/*
 // @run-at       document-start
@@ -11,6 +11,7 @@
 // ==/UserScript==
 /*
  * v6.13.5:用户拍板再强打一次峡谷据点(换记账键重新武装,只强打一次)。配合 v6.13.3 抢早出发+v6.13.4 天黑后 10 秒撤退,上次差 3 只,这次应能拿下并记下实测杀速。
+ * v6.13.12:跳过黑夜+疾行(用户 2026-12-13 令:跳过黑夜永远白天、人物行走加速)。跳黑夜:tick 里夜里把时钟拨到阶段末,下一帧游戏自己走正常 dawn() 切白天;竞技场/倒地时不动,免得清掉竞技场敌人;代价是夜首领不来了、夜里圣物也没了,换全天白天挖矿。疾行:游戏移速读 cfg.hero.speed(基准 8.64),改成 2 倍,每 tick 重设防游戏重置配置,小弟跟随也用同一速度;开关关掉恢复基准。
  * v6.13.11:天亮切图改死磕到底(用户 2026-12-13 实测:天亮后主角站基地不动也不切图)。根因:天亮窗口只有 2–15 秒,但 cycleStep 在家务 busy 时不跑,家务一趟占 50 多秒直接把窗口占满;且 2 秒等待一过主角就出门挖矿,窗口一过再也不切。改法:①天亮待切标志 dawnPending,天亮后 1 秒就切,不限 15 秒窗口,标志一直挂着、在营地就 1 秒一试直到切成,夜里清标志;②tick 里天亮待切时家务 busy 也不拦 cycleStep,家务进行中只许天亮切图、其他切图等家务干完;③主角天亮待切没切成之前待在营地等(家务照做),60 秒还没切成先出门挖矿,下次回营再切;④据点出发也等天亮切图(待切时 60 秒内不出发)。
  * v6.13.10:切图被拒不再拉黑(用户 2026-12-13 拍板:不要拉黑,1 秒后再试直到成功)。改法:删掉 70 秒拉黑(badCh),切图尝试节流从 8 秒改 1 秒,被拒 1 秒后重试直到切成;拒绝日志仍 2 分钟节流,防 1 秒一次刷屏。
  * v6.13.9:新增「🏠守家」开关(用户 2026-12-13 拍板:根本不需要守家;默认开,保持老行为)。关掉时抛弃守家模式:天黑不回家、夜里也在野外采矿;单图钻石采空就回营等切图,天亮切对切的另一张继续采。改法:守家开关默认开;关时 homeDeadline 不触发回营(血<28 保命撤退保留)、idle 在营地不再进 home 模式、decide() 在营地只做一次轻家务(不修墙)不进 home、野外钻石采空夜里也回营等切图、切图规则 3(天黑前切回最高章守夜)停用、采空切图不再要求白天剩≥40 秒、home 模式放行不再要求白天、forceGoMine 夜里也能叫出门。血<45 时在营地等回血再出门。
@@ -119,7 +120,7 @@
  */
 (function () {
   'use strict';
-  const VER = '6.13.11';
+  const VER = '6.13.12';
 
   // ---------- 1. document-start:捕获游戏内部实例(必须赶在游戏初始化前) ----------
   const REFS = (window.__SCB_REFS__ = window.__SCB_REFS__ || { game: null, hud: null, world: null, market: null });
@@ -202,7 +203,7 @@
     stats: { startInv: null, kills: 0 },
     moKnown: null, fullBarracksKey: null, panel: null, logEl: null, statEl: null,
     startedAt: 0, tickTimer: null, uiTimer: null, lastUiMs: 0,
-    cfg: { attack: true, boss: true, cycle: true, crate: true, quest: true, post: true, sell: true, relic: true, forge: true, build: true, hire: true, miners: true, repair: true, guard: true },
+    cfg: { attack: true, boss: true, cycle: true, crate: true, quest: true, post: true, sell: true, relic: true, forge: true, build: true, hire: true, miners: true, repair: true, guard: true, skipNight: true, fastWalk: true },
     keepAlive: { lastNativeFrame: 0, heartbeatMs: 0, audioOn: false, worker: null }
   };
   try { const savedCfg = JSON.parse(localStorage.getItem('scb_cfg') || 'null'); if (savedCfg) Object.assign(bot.cfg, savedCfg); } catch (e) {}
@@ -1629,6 +1630,16 @@
       if (nowMs - bot.lastUiMs > 500) { bot.lastUiMs = nowMs; renderPanel(); }
       return;
     }
+    // v6.13.12:跳过黑夜(用户令:永远白天)——夜里把时钟拨到阶段末,下一帧游戏自己走正常 dawn() 切白天;竞技场/倒地时不动,免得清掉竞技场敌人。代价:夜首领不来了,夜里圣物也没了,换全天白天挖矿
+    if (bot.cfg.skipNight && gNow && gNow.phase === 'night' && !gNow.arena && !gNow.down) { try { gNow.clock = gNow.phaseLen; } catch (e) {} }
+    // v6.13.12:疾行(用户令:人物行走加速)——游戏移速读 cfg.hero.speed(基准 8.64),改成 2 倍;每 tick 重设,防游戏重置配置;小弟跟随也用同一速度,跟得上;开关关掉就恢复基准
+    if (gNow && gNow.cfg && gNow.cfg.hero) {
+      try {
+        if (bot._baseSpeed == null) bot._baseSpeed = gNow.cfg.hero.speed || 8.64;
+        const want = bot.cfg.fastWalk ? bot._baseSpeed * 2 : bot._baseSpeed;
+        if (gNow.cfg.hero.speed !== want) gNow.cfg.hero.speed = want;
+      } catch (e) {}
+    }
     // v6.2:大怪全自动检测(节流扫描,异步不阻塞主循环);v6.13.0 打据点期间不进大怪场、不切图,免得守军重置白打(扫描照常)
     if (bot.cfg.boss && bot.live) { hookArenaResult(); bossSweep(); pollWorldBoss(); if (!bot.busy && bot.postRt.phase === 'idle') { instantWorldBoss(); instantBossCheck(); maybeBossScan(); } }
     if (bot.cfg.cycle && bot.live && bot.postRt.phase === 'idle' && (!bot.busy || bot.cycleRt.dawnPending)) cycleStep(); // v6.13.11:天亮待切时家务 busy 也不拦切图(家务能占满整个天亮窗口,这是天亮站着不动不切图的根因之一)
@@ -1804,7 +1815,7 @@
     p.style.cssText = 'position:fixed;left:10px;bottom:10px;z-index:99999;width:308px;background:rgba(12,14,20,.92);color:#e8e6df;border:1px solid #b8860b;border-radius:10px;font:12px/1.5 system-ui,sans-serif;padding:8px 10px;box-shadow:0 4px 18px rgba(0,0,0,.5)';
     p.innerHTML =
       '<div id="scb-head" style="display:flex;justify-content:space-between;align-items:center;cursor:move;user-select:none">' +
-      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.13.11</b>' +
+      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.13.12</b>' +
       '<span id="scb-fold" style="cursor:pointer;padding:0 6px;color:#ffd75e">—</span></div>' +
       '<div id="scb-body">' +
       '<button id="scb-btn" style="width:100%;margin:6px 0;padding:6px;background:#b8860b;color:#111;border:0;border-radius:6px;font-weight:700;cursor:pointer">▶ 开始自动挖矿</button>' +
@@ -1842,9 +1853,9 @@
     });
     head.addEventListener('pointerup', () => { drag = null; });
     renderCfgButtons();
-    log('v6.13.11 就绪:进游戏自动开启(点过停止的除外)。');
+    log('v6.13.12 就绪:进游戏自动开启(点过停止的除外)。');
   }
-  const CFG_DEFS = [['attack', '⚔攻击'], ['boss', '👹大怪'], ['cycle', '🗺️切图'], ['crate', '📦开箱'], ['quest', '🎯任务'], ['post', '🏳️据点'], ['sell', '💰卖钻'], ['relic', '🔮圣物'], ['forge', '🔨升武器'], ['build', '🏠升老家'], ['hire', '👥招募'], ['miners', '⛏派矿工'], ['repair', '🧱修墙'], ['guard', '🏠守家']];
+  const CFG_DEFS = [['attack', '⚔攻击'], ['boss', '👹大怪'], ['cycle', '🗺️切图'], ['crate', '📦开箱'], ['quest', '🎯任务'], ['post', '🏳️据点'], ['sell', '💰卖钻'], ['relic', '🔮圣物'], ['forge', '🔨升武器'], ['build', '🏠升老家'], ['hire', '👥招募'], ['miners', '⛏派矿工'], ['repair', '🧱修墙'], ['guard', '🏠守家'], ['skipNight', '☀️跳过黑夜'], ['fastWalk', '⚡疾行']];
   function renderCfgButtons() {
     const box = document.getElementById('scb-cfg'); if (!box) return;
     box.innerHTML = '';
@@ -1910,7 +1921,7 @@
         releaseAll();
         try { localStorage.setItem('scb_auto', '1'); } catch (e) {}
         if (elBtn) elBtn.textContent = '⏹ 停止';
-        log('Bot v6.13.11 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
+        log('Bot v6.13.12 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
         bot.tickTimer = setInterval(tick, 100);
         decide();
       }

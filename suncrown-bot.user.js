@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Suncrown 自动挖矿 Bot
 // @namespace    suncrown-bot
-// @version      6.13.18
+// @version      6.13.19
 // @description  烈日王城自动采集:实时游戏状态直读(无存档滞后)+A*级城门绕行+自动招矿工/弩手/派矿工/修墙/升级+后台保活
 // @match        https://suncrown.tapegame.org/*
 // @run-at       document-start
@@ -11,6 +11,7 @@
 // ==/UserScript==
 /*
  * v6.13.5:用户拍板再强打一次峡谷据点(换记账键重新武装,只强打一次)。配合 v6.13.3 抢早出发+v6.13.4 天黑后 10 秒撤退,上次差 3 只,这次应能拿下并记下实测杀速。
+ * v6.13.19:毛收益计数(用户 2026-12-14 令:测出上限)。refreshLive 里每次重建 bot.nodes 时对钻石矿做活→死差分:同一章内活钻石矿 id 消失就记 1 颗(主角+矿工都算,切图换章只对基线不计数,复活不扣);计数存 bot.gemMined,面板钻石行显示“采完 N 颗(毛)”。用途:毛收益(采完数)对净收益(钻石涨数),差值就是服务器扣的(含回退警告没抓到的 -1 小扣与 60 秒内节流掉的警告);测上限时关大怪(大怪掉落会污染毛净差)。
  * v6.13.18:删大怪熔断(用户 2026-12-14 令:不要熔断,失败继续就行了)。删 bossFailStreak(连败计数+3 次后暂停狙击 60 秒+熔断强制出门)、两处进场失败的调用、instantBossCheck 与周期扫描里的熔断期门禁、bossRt 的 consecFail/snipePauseUntil 字段与启动重置;进场失败只剩同一只怪 5 分钟不重进的黑名单(failIds),失败了继续扫下一只、主角照常挖矿。
  * v6.13.17 特别版:瞬移挖矿+多图切换(用户 2026-12-14 令:直接出特别版尝试一下)。①瞬移挖矿(新开关「🌀瞬移挖矿」默认开):钻石矿直接瞬移到矿点旁(改主角坐标,走路/城门/寻路全跳过),只对钻石矿、距离>5 格时生效;风险是服务器可能按“不可能移动”纠正库存(回退检测会报,实测看净收益)。②多图切换(新开关「🔀多图轮切」默认开):可去章节全列出来按章序轮切(沙漠→草地→…→海岸,低章矿血薄破得快;一轮约 10 章,回到第一章时矿已复活 200 秒),天亮切图与采空切图都切下一章;关掉回退到最高两章对切。③两开关都在面板上,随时可关,不用降版。
  * v6.13.16:提速“超越极限”(用户 2026-12-14 令)。①钻石矿采完不绕圈:钻石采完直接进包,绕矿点 3 个点白跑 2-4 秒/矿,采完直接 decide 下一个(金矿/宝箱仍绕圈)。②主角贴矿群走:选钻石矿时附近 14 格内每多 1 个活钻石矿减 3 分(最多 12 分),主角留在矿群里、35 矿工同时啃(矿工只在主角 20 格内才采)。③回退检测:可交易钻无故掉 2-50 颗就打一条 ⚠ 钻石回退日志(挂单一次扣几百颗且 120 秒内有挂单记录的不报,家务花钻另有日志);2026-12-14 01:08 查实大回退是 00:43 测 3x 留下的 t1 标签页在抢号(已关),单会话复测 681→713 净 +32、无弹窗,小回退 -2/-3 疑似服务器 fix.inv 静默纠正。
@@ -126,7 +127,7 @@
  */
 (function () {
   'use strict';
-  const VER = '6.13.18';
+  const VER = '6.13.19';
 
   // ---------- 1. document-start:捕获游戏内部实例(必须赶在游戏初始化前) ----------
   const REFS = (window.__SCB_REFS__ = window.__SCB_REFS__ || { game: null, hud: null, world: null, market: null });
@@ -206,7 +207,7 @@
     blacklist: new Map(), lastPoll: 0, lastSaveSnap: 0, lastTickMs: 0,
     lastKPress: 0, sendingMiners: false, busy: false, homeStay: false,
     lastEmerRepair: 0, moveDesyncSince: 0, atkDesyncCheck: 0, lastAtkPulse: 0,
-    stats: { startInv: null, kills: 0 },
+    stats: { startInv: null, kills: 0 }, gemMined: 0, // v6.13.19:钻石矿采完数(毛收益)
     moKnown: null, fullBarracksKey: null, panel: null, logEl: null, statEl: null,
     startedAt: 0, tickTimer: null, uiTimer: null, lastUiMs: 0,
     cfg: { attack: true, boss: true, cycle: true, crate: true, quest: true, post: true, sell: true, relic: true, forge: true, build: true, hire: true, miners: true, repair: true, guard: true, skipNight: true, fastWalk: 2, teleport: true, multiMap: true },
@@ -257,7 +258,13 @@
         seed: g.seed, ch: g.ch
       };
       if (Array.isArray(g.nodes) && g.nodes.length) {
+        // v6.13.19 毛收益计数:钻石矿由活变死就记 1 颗(主角+矿工都算);节点 id 跨图重号,只在同一章内差分,切图换章只对基线不计数;复活(死→活)不扣
+        const prevAlive = bot._gemAlivePrev, prevCh = bot._gemChPrev;
         bot.nodes = g.nodes.map(n => ({ id: n.id, kind: n.kind, x: n.x, z: n.z, r: n.r || RADII[n.kind] || 0.8, alive: !!n.alive }));
+        const curAlive = new Set();
+        for (const n of bot.nodes) if (n.kind === 'gem' && n.alive) curAlive.add(n.id);
+        if (prevAlive && prevCh === g.ch) for (const id of prevAlive) if (!curAlive.has(id)) bot.gemMined = (bot.gemMined || 0) + 1;
+        bot._gemAlivePrev = curAlive; bot._gemChPrev = g.ch;
       }
       // v6.13.16 回退检测:可交易钻无故掉 2-50 颗就报(挂单一次扣几百颗且 120 秒内有挂单记录的不报,家务花钻另有日志)
       const trad = (g.inv && g.inv.gem) || 0;
@@ -1843,7 +1850,7 @@
     p.style.cssText = 'position:fixed;left:10px;bottom:10px;z-index:99999;width:308px;background:rgba(12,14,20,.92);color:#e8e6df;border:1px solid #b8860b;border-radius:10px;font:12px/1.5 system-ui,sans-serif;padding:8px 10px;box-shadow:0 4px 18px rgba(0,0,0,.5)';
     p.innerHTML =
       '<div id="scb-head" style="display:flex;justify-content:space-between;align-items:center;cursor:move;user-select:none">' +
-      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.13.18</b>' +
+      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.13.19</b>' +
       '<span id="scb-fold" style="cursor:pointer;padding:0 6px;color:#ffd75e">—</span></div>' +
       '<div id="scb-body">' +
       '<button id="scb-btn" style="width:100%;margin:6px 0;padding:6px;background:#b8860b;color:#111;border:0;border-radius:6px;font-weight:700;cursor:pointer">▶ 开始自动挖矿</button>' +
@@ -1927,7 +1934,7 @@
       (st.phase === 'night' ? '🌙' : '☀️') + ' Day ' + st.day + ' 剩 ' + Math.ceil(st.left || 0) + 's ' + (bot.live ? '· 实时' : '· 存档') +
       '\nHP ' + Math.round(st.hero.hp) + (st.maxHp ? '/' + st.maxHp : '') + ' 饱食 ' + Math.round(st.hero.food) +
       ' 位置 ' + Math.round(bot.pos.x) + ',' + Math.round(bot.pos.z) +
-      '\n💎钻石 ' + gain('gem') + ' 🪙金 ' + gain('gold') + ' 🪵木 ' + gain('wood') + ' 🪨石 ' + gain('stone') +
+      '\n💎钻石 ' + gain('gem') + ' 采完' + (bot.gemMined || 0) + '颗(毛) 🪙金 ' + gain('gold') + ' 🪵木 ' + gain('wood') + ' 🪨石 ' + gain('stone') +
       '\n矿工 ' + workers() + '/20 战士 ' + soldiers() + '/8 外派 ' + moTxt + ' 老家 ' + st.shelter.lv + ' 级 兵营 ' + (st.barracks || 0) + ' 级' +
       (st.shelter.lv > 0 ? '\n城墙 ' + Math.round(st.shelter.hp) + (wallMax ? '/' + wallMax : '') : '') +
       '\n模式 ' + bot.mode + (bot.target ? ' 目标 ' + (bot.target.kind === 'home' ? '家' : (KIND_CN[bot.target.kind] || bot.target.kind)) : '') +
@@ -1959,7 +1966,7 @@
         releaseAll();
         try { localStorage.setItem('scb_auto', '1'); } catch (e) {}
         if (elBtn) elBtn.textContent = '⏹ 停止';
-        log('Bot v6.13.18 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
+        log('Bot v6.13.19 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
         bot.tickTimer = setInterval(tick, 100);
         decide();
       }

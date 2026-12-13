@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Suncrown 自动挖矿 Bot
 // @namespace    suncrown-bot
-// @version      6.13.10
+// @version      6.13.11
 // @description  烈日王城自动采集:实时游戏状态直读(无存档滞后)+A*级城门绕行+自动招矿工/弩手/派矿工/修墙/升级+后台保活
 // @match        https://suncrown.tapegame.org/*
 // @run-at       document-start
@@ -11,6 +11,7 @@
 // ==/UserScript==
 /*
  * v6.13.5:用户拍板再强打一次峡谷据点(换记账键重新武装,只强打一次)。配合 v6.13.3 抢早出发+v6.13.4 天黑后 10 秒撤退,上次差 3 只,这次应能拿下并记下实测杀速。
+ * v6.13.11:天亮切图改死磕到底(用户 2026-12-13 实测:天亮后主角站基地不动也不切图)。根因:天亮窗口只有 2–15 秒,但 cycleStep 在家务 busy 时不跑,家务一趟占 50 多秒直接把窗口占满;且 2 秒等待一过主角就出门挖矿,窗口一过再也不切。改法:①天亮待切标志 dawnPending,天亮后 1 秒就切,不限 15 秒窗口,标志一直挂着、在营地就 1 秒一试直到切成,夜里清标志;②tick 里天亮待切时家务 busy 也不拦 cycleStep,家务进行中只许天亮切图、其他切图等家务干完;③主角天亮待切没切成之前待在营地等(家务照做),60 秒还没切成先出门挖矿,下次回营再切;④据点出发也等天亮切图(待切时 60 秒内不出发)。
  * v6.13.10:切图被拒不再拉黑(用户 2026-12-13 拍板:不要拉黑,1 秒后再试直到成功)。改法:删掉 70 秒拉黑(badCh),切图尝试节流从 8 秒改 1 秒,被拒 1 秒后重试直到切成;拒绝日志仍 2 分钟节流,防 1 秒一次刷屏。
  * v6.13.9:新增「🏠守家」开关(用户 2026-12-13 拍板:根本不需要守家;默认开,保持老行为)。关掉时抛弃守家模式:天黑不回家、夜里也在野外采矿;单图钻石采空就回营等切图,天亮切对切的另一张继续采。改法:守家开关默认开;关时 homeDeadline 不触发回营(血<28 保命撤退保留)、idle 在营地不再进 home 模式、decide() 在营地只做一次轻家务(不修墙)不进 home、野外钻石采空夜里也回营等切图、切图规则 3(天黑前切回最高章守夜)停用、采空切图不再要求白天剩≥40 秒、home 模式放行不再要求白天、forceGoMine 夜里也能叫出门。血<45 时在营地等回血再出门。
  * v6.13.8:补 v6.13.7 实测短板(2026-12-13 19:40–19:46 验证:强制出门触发 1 次,主角出门采了 4 个钻石矿含北边(0,-33),钻石 5 分钟 +14;但前 4 分半主角白白站了两个白天,熔断 60 秒里也没去挖矿)。根因:①看门狗强制出门先把 homeStay 置 false 再调 decide(),decide() 见 homeStay false 又把主角按回 home 干家务,家务 busy 时出不了门;②熔断只停狙击,没人叫主角去挖矿。改法:新增 forceGoMine()(家务算干完,直接选最近钻石矿出发,不走 decide() 的回家务分支);看门狗与大怪熔断都改调它;在家站桩阈值 15 秒→10 秒;家务 busy TTL 180 秒→90 秒(家务合法最长约 56 秒);home 模式每 30 秒打一条待命原因日志(白天剩余/血量/活钻石矿数/busy),下次站桩直接看日志定原因。
@@ -118,7 +119,7 @@
  */
 (function () {
   'use strict';
-  const VER = '6.13.10';
+  const VER = '6.13.11';
 
   // ---------- 1. document-start:捕获游戏内部实例(必须赶在游戏初始化前) ----------
   const REFS = (window.__SCB_REFS__ = window.__SCB_REFS__ || { game: null, hud: null, world: null, market: null });
@@ -1026,14 +1027,15 @@
     await tryEnterBoss(hit.b, hit.why + ',预计 ' + hit.killSec.toFixed(1) + ' 秒');
   }
   // ---------- 10.6 切图循环(v6.7:切图刷新全图钻石矿;v6.9.1 起只在已解锁的最高两章之间对切;v6.12.0 加规则 1 天亮立刻切、规则 3 天黑前切回最高章;v6.12.1 天亮切图延迟 2 秒) ----------
-  bot.cycleRt = { lastTry: 0, lastBadLog: 0, prevPhase: null, dawnAt: 0 };
+  bot.cycleRt = { lastTry: 0, lastBadLog: 0, prevPhase: null, dawnAt: 0, dawnPending: false };
   function cycleStep() {
     const g = REFS.game, st = bot.state, rt = bot.cycleRt;
     if (!g || !st || g.arena || g.down) return;
     // v6.12.0 天亮检测:每 tick 更新上一阶段(放最前,哪怕后面提前返回也不丢天亮那一刻);v6.12.1 天亮切图延迟 2 秒(用户口径:天亮不要立即切图):天亮后 2–15 秒才算天亮窗口(主角万一刚到家也能补切)
     const isDawn = rt.prevPhase === 'night' && st.phase === 'day';
     rt.prevPhase = st.phase;
-    if (isDawn) rt.dawnAt = Date.now();
+    if (isDawn) { rt.dawnAt = Date.now(); rt.dawnPending = true; }
+    if (st.phase === 'night') rt.dawnPending = false; // v6.13.11:夜里清待切标志,下个天亮重挂
     if (st.phase !== 'day') return; // 只能白天切
     if (Math.hypot(bot.pos.x, bot.pos.z) >= CAMP_R) return; // 只在营地里切(游戏规定)
     if (st.hero.hp < (st.maxHp || 100) * 0.5) return; // 血太少先在家养好
@@ -1059,7 +1061,7 @@
     }
     const best = top2[top2.length - 1]; // 收益最大=最高章=最新地图(用户 2026-12-11 口径:做 1 3 最高章)
     const gemAlive = bot.nodes.some(n => n.kind === 'gem' && n.alive !== false);
-    const inDawnWindow = rt.dawnAt && now - rt.dawnAt >= 2000 && now - rt.dawnAt <= 15000; // v6.12.1:天亮后 2 秒才切(不是天亮那一刻就切),窗口到 15 秒
+    const inDawnWindow = rt.dawnPending && now - rt.dawnAt >= 1000; // v6.13.11:天亮后 1 秒就切,不限 15 秒窗口——待切标志一直挂着,在营地就 1 秒一试直到切成;夜里清标志
     let target = null, why = '';
     // 规则 3:天黑前切回收益最大(最高章)——白天剩≤25 秒且不在最高章,就切回最高章守夜;天黑前切不拦 left<40(守夜不出去,切完就待在营地);v6.13.9:守家关时停用,不用回最高章守夜
     if (guardOn() && st.left <= 25 && g.ch !== best) { target = best; why = '天黑前切回最高章'; }
@@ -1077,12 +1079,13 @@
       target = Math.max.apply(null, cands); why = '钻石采空切图';
     }
     if (target == null || target === g.ch) return;
+    if (bot.busy && why !== '天亮切图') return; // v6.13.11:家务进行中只许天亮切图,其他切图等家务干完
     rt.lastTry = now;
     const fromCh = g.ch, hud = REFS.hud;
     let ok = false;
     try { ok = !!(hud && typeof hud.onTravel === 'function' && hud.onTravel(target)); } catch (e) {}
     if (ok && REFS.game && REFS.game.ch === target) {
-      if (why === '天亮切图') rt.dawnAt = 0; // 天亮切成了,本轮天亮窗口关闭(失败不关,15 秒内还能补切)
+      if (why === '天亮切图') { rt.dawnAt = 0; rt.dawnPending = false; } // 天亮切成了,待切标志清掉
       log('🗺️ 切图:' + nameOf(fromCh) + '→' + nameOf(target) + '(' + why + '),新图 7 个钻石矿已刷新');
       bot.blacklist.clear(); // 节点 id 跨图重号,旧黑名单作废
       bot.target = null; bot.mode = 'idle'; bot.modeT = 0;
@@ -1154,7 +1157,7 @@
     }
     if (bot.busy || bot.bossRt.fightBusy) return; // 家务/大怪进场中不出发,免得冲突
     if (st.left < 60) return; // 白天剩太少不出发:打一趟约需 60 秒,出发太晚天黑前打不完(强打实测教训);撤退线 left<12 兜底
-    if (bot.cycleRt.dawnAt && now - bot.cycleRt.dawnAt < 3000) return; // 天亮先让切图走完(3 秒),据点出发抢早
+    if (bot.cycleRt.dawnPending && bot.cycleRt.dawnAt && now - bot.cycleRt.dawnAt < 60000) return; // v6.13.11:天亮待切没切成之前据点也不出发,等切图走完(60 秒还没切成再出发,下次回营再切)
     if (st.hero.hp < (st.maxHp || 100) * 0.85 || st.hero.food < 20) return;
     if (forceOnce) { try { localStorage.setItem('scb_post_force43b', '1'); } catch (e) {} log('🏳️ 强打一次峡谷据点(用户拍板):估算' + Math.round(clearSec) + '秒超门槛也试,血<55%/天黑/杀速不够立刻撤'); }
     startPostRun(cand, clearSec);
@@ -1628,7 +1631,7 @@
     }
     // v6.2:大怪全自动检测(节流扫描,异步不阻塞主循环);v6.13.0 打据点期间不进大怪场、不切图,免得守军重置白打(扫描照常)
     if (bot.cfg.boss && bot.live) { hookArenaResult(); bossSweep(); pollWorldBoss(); if (!bot.busy && bot.postRt.phase === 'idle') { instantWorldBoss(); instantBossCheck(); maybeBossScan(); } }
-    if (bot.cfg.cycle && bot.live && !bot.busy && bot.postRt.phase === 'idle') cycleStep();
+    if (bot.cfg.cycle && bot.live && bot.postRt.phase === 'idle' && (!bot.busy || bot.cycleRt.dawnPending)) cycleStep(); // v6.13.11:天亮待切时家务 busy 也不拦切图(家务能占满整个天亮窗口,这是天亮站着不动不切图的根因之一)
     if (bot.live) postStep();
     if (bot.cfg.sell && bot.live && !bot.busy) marketPatrol();
     if (bot.cfg.relic && bot.live && !bot.busy) relicPatrol();
@@ -1780,7 +1783,7 @@
       else releaseAll();
       if (!bot.busy) {
         if (bot.cfg.repair && st.phase === 'night' && st.shelter && st.shelter.lv > 0 && st.shelter.hp < (st.shelter.max || 1e9) * 0.4 && performance.now() - bot.lastEmerRepair > 20000) { bot.lastEmerRepair = performance.now(); repairWall(); }
-        const inDawnDelay = bot.cycleRt.dawnAt && Date.now() - bot.cycleRt.dawnAt < 2000; // v6.12.2:天亮切图延迟 2 秒——天亮后 2 秒内主角待在营地等切图(家务照做),不然 2 秒一到主角已走出营地、切图切不成;2 秒后切完(或切不成)再出门
+        const inDawnDelay = bot.cycleRt.dawnPending && bot.cycleRt.dawnAt && Date.now() - bot.cycleRt.dawnAt < 60000; // v6.13.11:天亮待切没切成之前主角待在营地等切图(家务照做),1 秒一试直到切成;60 秒还没切成先出门挖矿,下次回营再切(待切标志一直挂着)
         const canGo = st.hero.hp > 45 && !inDawnDelay && (guardOn() ? (st.phase === 'day' && st.left > 15) : true); // v6.13.9:守家关时 home 模式也不用等白天,血够就出门
         if (canGo) { bot.mode = 'idle'; bot.modeT = 0; decide(); }
       }
@@ -1801,7 +1804,7 @@
     p.style.cssText = 'position:fixed;left:10px;bottom:10px;z-index:99999;width:308px;background:rgba(12,14,20,.92);color:#e8e6df;border:1px solid #b8860b;border-radius:10px;font:12px/1.5 system-ui,sans-serif;padding:8px 10px;box-shadow:0 4px 18px rgba(0,0,0,.5)';
     p.innerHTML =
       '<div id="scb-head" style="display:flex;justify-content:space-between;align-items:center;cursor:move;user-select:none">' +
-      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.13.10</b>' +
+      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.13.11</b>' +
       '<span id="scb-fold" style="cursor:pointer;padding:0 6px;color:#ffd75e">—</span></div>' +
       '<div id="scb-body">' +
       '<button id="scb-btn" style="width:100%;margin:6px 0;padding:6px;background:#b8860b;color:#111;border:0;border-radius:6px;font-weight:700;cursor:pointer">▶ 开始自动挖矿</button>' +
@@ -1839,7 +1842,7 @@
     });
     head.addEventListener('pointerup', () => { drag = null; });
     renderCfgButtons();
-    log('v6.13.10 就绪:进游戏自动开启(点过停止的除外)。');
+    log('v6.13.11 就绪:进游戏自动开启(点过停止的除外)。');
   }
   const CFG_DEFS = [['attack', '⚔攻击'], ['boss', '👹大怪'], ['cycle', '🗺️切图'], ['crate', '📦开箱'], ['quest', '🎯任务'], ['post', '🏳️据点'], ['sell', '💰卖钻'], ['relic', '🔮圣物'], ['forge', '🔨升武器'], ['build', '🏠升老家'], ['hire', '👥招募'], ['miners', '⛏派矿工'], ['repair', '🧱修墙'], ['guard', '🏠守家']];
   function renderCfgButtons() {
@@ -1907,7 +1910,7 @@
         releaseAll();
         try { localStorage.setItem('scb_auto', '1'); } catch (e) {}
         if (elBtn) elBtn.textContent = '⏹ 停止';
-        log('Bot v6.13.10 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
+        log('Bot v6.13.11 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
         bot.tickTimer = setInterval(tick, 100);
         decide();
       }

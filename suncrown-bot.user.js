@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Suncrown 自动挖矿 Bot
 // @namespace    suncrown-bot
-// @version      6.13.6
+// @version      6.13.7
 // @description  烈日王城自动采集:实时游戏状态直读(无存档滞后)+A*级城门绕行+自动招矿工/弩手/派矿工/修墙/升级+后台保活
 // @match        https://suncrown.tapegame.org/*
 // @run-at       document-start
@@ -11,6 +11,7 @@
 // ==/UserScript==
 /*
  * v6.13.5:用户拍板再强打一次峡谷据点(换记账键重新武装,只强打一次)。配合 v6.13.3 抢早出发+v6.13.4 天黑后 10 秒撤退,上次差 3 只,这次应能拿下并记下实测杀速。
+ * v6.13.7:修切图不正常+角色卡住不采矿(用户 2026-12-13 报,电脑1实测 19:28 去(0,-33)钻石矿走路超时后主角在家 0,-8 站桩 4 分钟,钻石 3 分钟只涨 7 颗,面板重启也没恢复)。根因三处:①出城寻路只绕南城门,去北边/东边/西边的矿要直穿城墙,主角顶墙 40 秒走路超时;②start() 不重置 mode/target/homeStay/busy,重启后 decide() 在 home 模式直接返回,重启等于没重启;③实时模式没有坐标不动检测,只有走路 40 秒/采集 32 秒超时。改法:出城后目标不在南边时沿墙外弧线(半径 12.5)绕到目标方向再过去,野外到野外直线穿墙时也绕弧线;tick 里加卡住看门狗(走路/回程 12 秒坐标不动就拉黑目标换下一个,在家白天站桩 15 秒就强制出门);start/stop 重置模式/目标/homeStay/busy/据点阶段/进场锁;大怪连续进场失败 3 次就暂停狙击 60 秒先去挖矿。
  * v6.13.6:用户拍板普通大怪+cut补刀黄昏守卫都改成 1.5 秒(原普通 3 秒、cut 补刀 8 秒)。世界首领仍守 3 秒不动。
  * v6.13.4:回营截止放宽(用户拍板:城堡够强,天黑后 10 秒再回都可以)。挖矿/采集/绕圈的回家判定改按「天黑+10 秒」截止算路程,不再提前十几秒往回赶;打据点可打到天黑后 10 秒再撤,杀速投影按新截止算;在家放行出门放宽到白天剩>15 秒。切图天黑前切回最高章不变(切图只能白天)。
  * v6.13.3:据点估算校准(强打实测:49 秒杀 25/28 只守军、主角血最低 89%,旧估算 754 秒严重偏低,撤退因出发太晚天黑前差 3 只)。改:战斗结束记录实测杀速存 localStorage 供下次估算;出发要求白天剩≥60 秒且天亮只等 3 秒抢早;撤退线放宽(天黑剩<12 秒、打>85 秒、杀速投影留 8 秒)。
@@ -114,7 +115,7 @@
  */
 (function () {
   'use strict';
-  const VER = '6.13.6';
+  const VER = '6.13.7';
 
   // ---------- 1. document-start:捕获游戏内部实例(必须赶在游戏初始化前) ----------
   const REFS = (window.__SCB_REFS__ = window.__SCB_REFS__ || { game: null, hud: null, world: null, market: null });
@@ -379,6 +380,15 @@
       if (pIn) { // 出城:人在墙内,先到门内侧再穿出去
         pts.push({ x: 0, z: 7.5, kind: 'gate' });
         pts.push({ x: 0, z: 13.5, kind: 'gate' });
+        // v6.13.7:目标不在南边时,出门后沿墙外弧线(半径 12.5)绕到目标方向再过去——旧写法出门后直奔目标,去北边/东边/西边的矿要直穿城墙,主角顶墙 40 秒走路超时(2026-12-13 实测去(0,-33)钻石矿超时,随后在家站桩 4 分钟)。南边目标(夹角<0.6 弧度)不用绕。
+        const aT = Math.atan2(tx, tz);
+        if (Math.abs(aT) > 0.6) {
+          const steps = Math.max(1, Math.ceil(Math.abs(aT) / 0.55));
+          for (let i = 1; i <= steps; i++) {
+            const a = aT * (i / steps);
+            pts.push({ x: Math.sin(a) * 12.5, z: Math.cos(a) * 12.5, kind: 'gate' });
+          }
+        }
       } else { // 回城:沿墙外弧线(半径 12.5)绕到城门正南方,避免贴墙滑动卡在门柱
         let a0 = Math.atan2(px, pz);
         const steps = Math.max(1, Math.ceil(Math.abs(a0) / 0.55));
@@ -388,6 +398,22 @@
         }
         pts.push({ x: 0, z: 13.5, kind: 'gate' });
         pts.push({ x: 0, z: 7.5, kind: 'gate' });
+      }
+    } else if (!pIn && !tIn) {
+      // v6.13.7:野外到野外,直线会穿城墙(线段到原点距离<13)时也绕墙外弧线,别直穿。家门口(0,2)目标走回城分支,不进这里。
+      const dx = tx - px, dz = tz - pz, len2 = dx * dx + dz * dz;
+      let t = len2 > 0 ? Math.max(0, Math.min(1, (-(px * dx + pz * dz)) / len2)) : 0;
+      const cx = px + dx * t, cz = pz + dz * t;
+      if (Math.hypot(cx, cz) < 13 && Math.hypot(tx, tz) > 13) {
+        const a0 = Math.atan2(px, pz), aT = Math.atan2(tx, tz);
+        let da = aT - a0;
+        while (da > Math.PI) da -= 2 * Math.PI;
+        while (da < -Math.PI) da += 2 * Math.PI;
+        const steps = Math.max(1, Math.ceil(Math.abs(da) / 0.55));
+        for (let i = 1; i <= steps; i++) {
+          const a = a0 + da * (i / steps);
+          pts.push({ x: Math.sin(a) * 12.5, z: Math.cos(a) * 12.5, kind: 'gate' });
+        }
       }
     }
     pts.push({ x: tx, z: tz, kind: 'final' });
@@ -725,7 +751,7 @@
   }
 
   // ---------- 10.5 大怪全自动·残血狙击(v6.11:Gemini Neon 方案+源码核实:1-10 级全打,按实测 DPS 定阈值狙击残血,不再见怪就进;世界首领仍立刻进场打满) ----------
-  bot.bossRt = { lastScan: 0, lastFightAt: 0, lastRefresh: 0, lastWbPoll: 0, scanBusy: false, failIds: new Map(), tries: new Map(), wasArena: false, dealt: 0, lastPopupScan: 0, resultSeenAt: 0, sectorIdx: 0, lastBossCount: -1, lastSkipLog: 0, fightBusy: false, sweepBusy: false, lastSweep: 0, wbPollBusy: false, wbInfo: null, lastWbZeroLog: 0, hpHist: new Map(), dps: 3960, cutRetry: null, currentBossId: null, currentBossLv: 0, lastFightDealt: 0, lastResult: null, retreated: false };
+  bot.bossRt = { lastScan: 0, lastFightAt: 0, lastRefresh: 0, lastWbPoll: 0, scanBusy: false, failIds: new Map(), tries: new Map(), wasArena: false, dealt: 0, lastPopupScan: 0, resultSeenAt: 0, sectorIdx: 0, lastBossCount: -1, lastSkipLog: 0, fightBusy: false, sweepBusy: false, lastSweep: 0, wbPollBusy: false, wbInfo: null, lastWbZeroLog: 0, hpHist: new Map(), dps: 3960, cutRetry: null, currentBossId: null, currentBossLv: 0, lastFightDealt: 0, lastResult: null, retreated: false, consecFail: 0, snipePauseUntil: 0 };
   function worldRef() { const w = REFS.world; return (w && typeof w.onBossFight === 'function') ? w : null; }
   function maybeBossScan() {
     const rt = bot.bossRt, now = Date.now();
@@ -855,9 +881,19 @@
       rt.lastFightAt = Date.now();
       await sleep(2000); // v6.12.3:进场验证 5 秒→2 秒(竞技场 1 秒内就开,2 秒没开就是没进成);早放 fightBusy,下一只抢得更快
       const g2 = REFS.game;
-      if (!g2 || !g2.arena) { rt.failIds.set(b.id, Date.now()); rt.currentBossId = null; log('大怪没进成场(可能被抢/夜里/次数问题),这只先跳过'); }
-    } catch (e) { rt.failIds.set(b.id, Date.now()); rt.currentBossId = null; }
+      if (!g2 || !g2.arena) { rt.failIds.set(b.id, Date.now()); rt.currentBossId = null; log('大怪没进成场(可能被抢/夜里/次数问题),这只先跳过'); bossFailStreak(rt); }
+      else rt.consecFail = 0; // 真进场了,连败清零
+    } catch (e) { rt.failIds.set(b.id, Date.now()); rt.currentBossId = null; bossFailStreak(rt); }
     rt.fightBusy = false;
+  }
+  // v6.13.7 大怪熔断:连续进场失败 3 次就暂停狙击 60 秒先去挖矿,别在“扫→命中→失败→再扫”里空转(2026-12-13 实测 4 分钟全失败,主角站桩不采矿)
+  function bossFailStreak(rt) {
+    rt.consecFail = (rt.consecFail || 0) + 1;
+    if (rt.consecFail >= 3) {
+      rt.consecFail = 0;
+      rt.snipePauseUntil = Date.now() + 60000;
+      log('👹 大怪连续进场失败 3 次,暂停狙击 60 秒先去挖矿');
+    }
   }
   // 狙击触发(v6.11,每 tick):先处理 cut 补刀,再对当前名单跑狙击判定;不再见新怪就进
   function instantBossCheck() {
@@ -881,6 +917,7 @@
     const bosses = (w.data && Array.isArray(w.data.bosses)) ? w.data.bosses.filter(b => b && b.hp > 0) : [];
     if (!bosses.length) return;
     if (st.phase !== 'day' || st.left < 1.5 || g.arena || g.down) return; // v6.13.6:黄昏守卫 3 秒→1.5 秒(普通大怪,竞技场内时钟暂停)
+    if (rt.snipePauseUntil && Date.now() < rt.snipePauseUntil) return; // v6.13.7 熔断期内不狙击
     if (Date.now() - rt.lastFightAt < 1000) return; // v6.12.3:战后只缓 1 秒(原 3 秒),抢怪最低延迟
     const hit = snipeEval(bosses);
     if (!hit) return;
@@ -947,6 +984,7 @@
     if (!g || !w || !st || rt.fightBusy) return;
     const now = Date.now();
     if (st.phase !== 'day' || st.left < 1.5 || g.arena || g.down) return; // v6.13.6:黄昏守卫 3 秒→1.5 秒(普通大怪)
+    if (rt.snipePauseUntil && now < rt.snipePauseUntil) return; // v6.13.7 熔断期内不狙击
     if (now - rt.lastFightAt < 1000) return; // v6.12.3:战后只缓 1 秒,场上还有怪就接着打下一只
     // v6.12.7(Neon 审查):删掉这里重复的世界首领分支——pollWorldBoss(2 秒快查)+instantWorldBoss+tryEnterWorldBoss 已完全覆盖;旧分支进场后立刻释放 fightBusy、2 秒后才验证,有重复进场窗口。世界首领统一只走 tryEnterWorldBoss(进场锁持有到验证完)。
     const bosses = (w.data && Array.isArray(w.data.bosses)) ? w.data.bosses.filter(b => b && b.hp > 0) : [];
@@ -1568,6 +1606,38 @@
     if (bot.cfg.sell && bot.live && !bot.busy) marketPatrol();
     if (bot.cfg.relic && bot.live && !bot.busy) relicPatrol();
 
+    // v6.13.7 卡住看门狗(实测:走路超时后主角在家 0,-8 站桩 4 分钟,重启也没恢复;实时模式旧代码只有走路 40 秒/采集 32 秒超时,没有坐标不动检测;gather 采集中站桩是正常的,不纳入;竞技场已在上面提前返回)
+    if (!bot.stuckRt) bot.stuckRt = { x: bot.pos.x, z: bot.pos.z, at: Date.now(), logAt: 0 };
+    {
+      const sr = bot.stuckRt, nowW = Date.now();
+      const moved = Math.hypot(bot.pos.x - sr.x, bot.pos.z - sr.z);
+      if (moved > 0.5) { sr.x = bot.pos.x; sr.z = bot.pos.z; sr.at = nowW; }
+      else {
+        const idleMs = nowW - sr.at;
+        const inCamp = Math.hypot(bot.pos.x, bot.pos.z) < CAMP_R;
+        if ((bot.mode === 'go' || bot.mode === 'sweep' || (bot.mode === 'post' && bot.postRt.phase !== 'fight')) && idleMs > 12000) {
+          if (bot.mode === 'post') { log('⚠️ 去据点路上卡住不动 12 秒,撤退回营'); endPostRun(false, '去据点路上卡住不动'); }
+          else {
+            const t = bot.target;
+            log('⚠️ 卡住不动 12 秒(模式 ' + bot.mode + ',坐标 ' + Math.round(bot.pos.x) + ',' + Math.round(bot.pos.z) + '),拉黑目标换下一个');
+            releaseAll();
+            if (t && t.id != null) bot.blacklist.set(t.id, Date.now() + 20000);
+            bot.target = null; bot.mode = 'idle'; bot.modeT = 0;
+            decide();
+          }
+          sr.x = bot.pos.x; sr.z = bot.pos.z; sr.at = nowW;
+        } else if ((bot.mode === 'home' || bot.mode === 'idle') && inCamp && st.phase === 'day' && st.left > 20 && !bot.busy && idleMs > 15000 && bot.nodes.some(n => n.kind === 'gem' && n.alive !== false && !(bot.blacklist.get(n.id) > nowW))) {
+          log('⚠️ 在家站桩不动 15 秒(白天剩 ' + Math.round(st.left) + ' 秒,本图还有钻石矿),强制出门挖矿');
+          bot.homeStay = false; bot.mode = 'idle'; bot.modeT = 0; bot.target = null;
+          sr.x = bot.pos.x; sr.z = bot.pos.z; sr.at = nowW;
+          decide();
+        } else if (bot.mode === 'home' && bot.busy && idleMs > 30000 && nowW - sr.logAt > 30000) {
+          sr.logAt = nowW;
+          log('⚠️ 在家等家务,家务 busy 已卡 ' + Math.round(idleMs / 1000) + ' 秒(180 秒 TTL 会强制释放)');
+        }
+      }
+    }
+
     let wantMove = false, wantAttack = false;
     if (bot.mode === 'post') {
       // v6.13.0 自动拿据点驱动:go 去据点→fight 站桩输出→return 回营收尾
@@ -1695,7 +1765,7 @@
     p.style.cssText = 'position:fixed;left:10px;bottom:10px;z-index:99999;width:308px;background:rgba(12,14,20,.92);color:#e8e6df;border:1px solid #b8860b;border-radius:10px;font:12px/1.5 system-ui,sans-serif;padding:8px 10px;box-shadow:0 4px 18px rgba(0,0,0,.5)';
     p.innerHTML =
       '<div id="scb-head" style="display:flex;justify-content:space-between;align-items:center;cursor:move;user-select:none">' +
-      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.13.6</b>' +
+      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.13.7</b>' +
       '<span id="scb-fold" style="cursor:pointer;padding:0 6px;color:#ffd75e">—</span></div>' +
       '<div id="scb-body">' +
       '<button id="scb-btn" style="width:100%;margin:6px 0;padding:6px;background:#b8860b;color:#111;border:0;border-radius:6px;font-weight:700;cursor:pointer">▶ 开始自动挖矿</button>' +
@@ -1733,7 +1803,7 @@
     });
     head.addEventListener('pointerup', () => { drag = null; });
     renderCfgButtons();
-    log('v6.13.6 就绪:进游戏自动开启(点过停止的除外)。');
+    log('v6.13.7 就绪:进游戏自动开启(点过停止的除外)。');
   }
   const CFG_DEFS = [['attack', '⚔攻击'], ['boss', '👹大怪'], ['cycle', '🗺️切图'], ['crate', '📦开箱'], ['quest', '🎯任务'], ['post', '🏳️据点'], ['sell', '💰卖钻'], ['relic', '🔮圣物'], ['forge', '🔨升武器'], ['build', '🏠升老家'], ['hire', '👥招募'], ['miners', '⛏派矿工'], ['repair', '🧱修墙']];
   function renderCfgButtons() {
@@ -1793,9 +1863,15 @@
         if (!bot.state && !okLive) { poll().then(() => { if (bot.state) { bot.est.x = bot.state.hero.x; bot.est.z = bot.state.hero.z; } }); }
         bot.running = true;
         bot.startedAt = Date.now();
+        // v6.13.7:重启必须真复位——旧 start() 不碰 mode/target/homeStay/busy,卡在 home 模式时 decide() 直接返回,重启等于没重启(2026-12-13 实测重启后仍站桩)。据点阶段/进场锁/卡住看门狗一并复位;大怪拉黑与次数保留,免得重启立刻重抢同一只。
+        bot.mode = 'idle'; bot.target = null; bot.route = []; bot.homeStay = false;
+        bot.busy = false; bot._busySeen_busy = 0; bot.postRt.phase = 'idle';
+        bot.bossRt.fightBusy = false; bot.bossRt.cutRetry = null; bot.bossRt.consecFail = 0; bot.bossRt.snipePauseUntil = 0;
+        bot.moveDesyncSince = 0; bot.stuckRt = null;
+        releaseAll();
         try { localStorage.setItem('scb_auto', '1'); } catch (e) {}
         if (elBtn) elBtn.textContent = '⏹ 停止';
-        log('Bot v6.13.6 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
+        log('Bot v6.13.7 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
         bot.tickTimer = setInterval(tick, 100);
         decide();
       }
@@ -1804,6 +1880,7 @@
   function stop() {
     bot.running = false;
     if (bot.tickTimer) { clearInterval(bot.tickTimer); bot.tickTimer = null; }
+    bot.busy = false; bot.bossRt.fightBusy = false; // v6.13.7:停下就释放忙碌标志,下次启动不再被旧 busy 卡住
     releaseAll();
     try { localStorage.setItem('scb_auto', '0'); } catch (e) {}
     if (elBtn) elBtn.textContent = '▶ 开始自动挖矿';

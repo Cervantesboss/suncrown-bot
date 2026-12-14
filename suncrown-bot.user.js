@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Suncrown 自动挖矿 Bot
 // @namespace    suncrown-bot
-// @version      6.13.22
+// @version      6.13.23
 // @description  烈日王城自动采集:实时游戏状态直读(无存档滞后)+A*级城门绕行+自动招矿工/弩手/派矿工/修墙/升级+后台保活
 // @match        https://suncrown.tapegame.org/*
 // @run-at       document-start
@@ -11,6 +11,7 @@
 // ==/UserScript==
 /*
  * v6.13.5:用户拍板再强打一次峡谷据点(换记账键重新武装,只强打一次)。配合 v6.13.3 抢早出发+v6.13.4 天黑后 10 秒撤退,上次差 3 只,这次应能拿下并记下实测杀速。
+ * v6.13.23:两处(用户 2026-12-14 令:不打 5 级以下大怪;攻击力可以输入数值调整倍数)。①狙击判定加等级过滤:Lv<5 直接跳过(原“低级抢进”分支删掉),只打 Lv5+;cut 补刀也加同级过滤;世界首领走单独通道(lv:0 直进)不受影响。②伤害倍数可输入:开关改名 atk、倍数存 cfg.atkMul(默认 10),面板「💥伤害」按钮旁加数字输入框,回车或失焦生效(<1 或非数字恢复原值);强制逻辑按当前倍数算,日志写实际倍数。
  * v6.13.22:伤害 10x(用户 2026-12-14 令:仅主角的话搞个 10 倍)。3x 改 10x,开关改名 atk10、标签「💥伤害×10」,其余同 v6.13.21(按武器序号记底值、伤害与采集都 ×10、关时还原、只改主角武器)。
  * v6.13.21:伤害 3x(用户 2026-12-14 令:攻击力太低,搞 3 倍)。源码核实:主角伤害 = weapon.dmg×(1+0.15×狮心层数)×(狂怒/力量倍率),采集每下 = weapon.gather+磁石层数;武器是静态表引用 weapons[hero.w],改 weapon.dmg/gather 即改表。新开关「💥伤害×3」默认开:每 tick 按武器序号记底值(换武器重读),伤害与采集都 ×3,关时还原。只改主角武器,小弟伤害不变;服务器只校验收获账本、不模拟战斗,伤害改动只表现为打得快(实测看大怪 dealt/sec)。
  * v6.13.20:强制切图间隔 10 秒(用户 2026-12-14 令:测切图是否造成钻回滚)。cycleStep 里切图前卡一道:上次切成后 10 秒内不切,到点再试(天亮待切标志一直挂着,不会丢窗口;采空切图在营地等,先采金/木/石或待命)。切成后记 lastTravelAt,冷却中日志 5 秒节流。用途:对比 2x 走路组(净 9.0/分钟、入账 46.2%、回退 4 次 -15),看回退是否减少、入账率是否上升;若间隔把整轮拉到 200 秒以上(复活时间),服务器账本也可能对上。
@@ -130,7 +131,7 @@
  */
 (function () {
   'use strict';
-  const VER = '6.13.22';
+  const VER = '6.13.23';
 
   // ---------- 1. document-start:捕获游戏内部实例(必须赶在游戏初始化前) ----------
   const REFS = (window.__SCB_REFS__ = window.__SCB_REFS__ || { game: null, hud: null, world: null, market: null });
@@ -213,7 +214,7 @@
     stats: { startInv: null, kills: 0 }, gemMined: 0, // v6.13.19:钻石矿采完数(毛收益)
     moKnown: null, fullBarracksKey: null, panel: null, logEl: null, statEl: null,
     startedAt: 0, tickTimer: null, uiTimer: null, lastUiMs: 0,
-    cfg: { attack: true, boss: true, cycle: true, crate: true, quest: true, post: true, sell: true, relic: true, forge: true, build: true, hire: true, miners: true, repair: true, guard: true, skipNight: true, fastWalk: 2, teleport: true, multiMap: true, atk10: true },
+    cfg: { attack: true, boss: true, cycle: true, crate: true, quest: true, post: true, sell: true, relic: true, forge: true, build: true, hire: true, miners: true, repair: true, guard: true, skipNight: true, fastWalk: 2, teleport: true, multiMap: true, atk: true, atkMul: 10 },
     keepAlive: { lastNativeFrame: 0, heartbeatMs: 0, audioOn: false, worker: null }
   };
   try { const savedCfg = JSON.parse(localStorage.getItem('scb_cfg') || 'null'); if (savedCfg) Object.assign(bot.cfg, savedCfg); } catch (e) {}
@@ -260,15 +261,16 @@
         barracks: g.barracks || 0, squad: Array.isArray(g.squad) ? g.squad : [],
         seed: g.seed, ch: g.ch
       };
-      // v6.13.22 伤害 10x(用户 2026-12-14 令:仅主角的话搞个 10 倍)。游戏武器是静态表引用 weapons[hero.w],改 weapon.dmg/gather 即改表;按武器序号记底值,换武器重读,开关关时还原。只改主角武器(战斗伤害+采集每下),小弟伤害不变;服务器只校验收获账本、不模拟战斗,伤害改动只表现为打得快
+      // v6.13.23 伤害倍数可输入(用户 2026-12-14 令:攻击力可以输入数值调整倍数)。倍数存 cfg.atkMul(默认 10),面板输入框改数;开关 cfg.atk。游戏武器是静态表引用 weapons[hero.w],改 weapon.dmg/gather 即改表;按武器序号记底值,换武器重读,开关关时还原。只改主角武器(战斗伤害+采集每下),小弟伤害不变;服务器只校验收获账本、不模拟战斗,伤害改动只表现为打得快
       const wp = g.weapon;
       if (wp && typeof wp.dmg === 'number') {
         if (bot._atkBaseIdx !== hero.w || !bot._atkBase) { bot._atkBaseIdx = hero.w; bot._atkBase = { dmg: wp.dmg, gather: (typeof wp.gather === 'number' ? wp.gather : 0) }; }
-        const wantDmg = bot.cfg.atk10 ? bot._atkBase.dmg * 10 : bot._atkBase.dmg;
-        const wantGather = bot.cfg.atk10 ? bot._atkBase.gather * 10 : bot._atkBase.gather;
+        const atkOn = !!bot.cfg.atk, atkMul = (typeof bot.cfg.atkMul === 'number' && Number.isFinite(bot.cfg.atkMul) && bot.cfg.atkMul >= 1) ? bot.cfg.atkMul : 10;
+        const wantDmg = atkOn ? bot._atkBase.dmg * atkMul : bot._atkBase.dmg;
+        const wantGather = atkOn ? bot._atkBase.gather * atkMul : bot._atkBase.gather;
         if (wp.dmg !== wantDmg || wp.gather !== wantGather) {
           wp.dmg = wantDmg; wp.gather = wantGather;
-          log('⚔️伤害×10:' + (bot.cfg.atk10 ? '开' : '关') + ',武器伤害 ' + bot._atkBase.dmg + '→' + wantDmg + ',采集 ' + bot._atkBase.gather + '→' + wantGather);
+          log('⚔️伤害×' + atkMul + ':' + (atkOn ? '开' : '关') + ',武器伤害 ' + bot._atkBase.dmg + '→' + wantDmg + ',采集 ' + bot._atkBase.gather + '→' + wantGather);
         }
       }
       if (Array.isArray(g.nodes) && g.nodes.length) {
@@ -892,15 +894,15 @@
     const rt = bot.bossRt, now = Date.now(), dps = rt.dps || 3960;
     let best = null;
     for (const b of bosses) {
-      if (!b || !(b.hp > 0)) continue; // 低级怪也要,照样按阈值狙
+      if (!b || !(b.hp > 0)) continue;
+      if ((b.lv || 0) < 5) continue; // v6.13.23:用户令,不打 5 级以下大怪(只打 Lv5+)
       const f = rt.failIds.get(b.id); if (f && now - f <= 300000) continue;
       const tr = rt.tries.get(b.id); if (tr && tr.n >= 3 && now - tr.t <= 1800000) continue;
       const h = rt.hpHist.get(b.id);
       if (!h || now - h.ts > 3000) continue; // 没新鲜血量读数不进(读数过期可能是死了或已不在)
       const killSec = b.hp / dps, ratio = b.max > 0 ? b.hp / b.max : 1;
       let why = '';
-      if (b.lv <= 4) why = '低级抢进'; // v6.11.7:5 级下见怪就进,不等停手也不等残血——都是秒杀,等就抢不到(用户 2026-12-10 口径)
-      else if (b.hp >= 12000 && b.hp <= 48000) why = '黄金狙击'; // v6.11.8:高血怪也不等了——延迟进场会被高级玩家先秒掉(用户 2026-12-11 口径);血≤10 万见怪就进
+      if (b.hp >= 12000 && b.hp <= 48000) why = '黄金狙击'; // v6.11.8:高血怪也不等了——延迟进场会被高级玩家先秒掉(用户 2026-12-11 口径);血≤10 万见怪就进
       else if (b.hp >= 1 && b.hp < 12000) why = '补刀'; // v6.11.8:同上,≤25% 门槛取消(否则 Lv5 在 25-31% 区段无区可进)
       else if (b.hp > 48000 && b.hp <= 100000) why = '次选'; // v6.11.8:同上,已受伤/停手条件取消;血>10 万(7 级满血以上)仍不进,按现在 DPS 打不死会超时
       else continue;
@@ -972,7 +974,8 @@
         rt.cutRetry = null;
         if (st.phase === 'day' && st.left >= 1.5 && !g.arena && !g.down) {
           const b = (w.data && Array.isArray(w.data.bosses)) ? w.data.bosses.find(x => x && x.id === cr.id && x.hp > 0) : null;
-          if (b) {
+          if (b && (b.lv || 0) < 5) log('✂️ 补刀目标 Lv' + b.lv + ' 是 5 级以下大怪,放弃补刀'); // v6.13.23:不打 5 级以下大怪
+          else if (b) {
             if (b.hp > 100000) { log('✂️ 补刀目标血量已回升到 ' + Math.ceil(b.hp) + ',放弃补刀'); }
             else { log('✂️ 补刀进场 Lv' + (b.lv || cr.lv || '?') + '(血 ' + Math.ceil(b.hp) + ')'); tryEnterBoss(b, 'cut 补刀'); }
           } else log('✂️ 补刀目标已不在地图上(死了),放弃');
@@ -1870,7 +1873,7 @@
     p.style.cssText = 'position:fixed;left:10px;bottom:10px;z-index:99999;width:308px;background:rgba(12,14,20,.92);color:#e8e6df;border:1px solid #b8860b;border-radius:10px;font:12px/1.5 system-ui,sans-serif;padding:8px 10px;box-shadow:0 4px 18px rgba(0,0,0,.5)';
     p.innerHTML =
       '<div id="scb-head" style="display:flex;justify-content:space-between;align-items:center;cursor:move;user-select:none">' +
-      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.13.22</b>' +
+      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.13.23</b>' +
       '<span id="scb-fold" style="cursor:pointer;padding:0 6px;color:#ffd75e">—</span></div>' +
       '<div id="scb-body">' +
       '<button id="scb-btn" style="width:100%;margin:6px 0;padding:6px;background:#b8860b;color:#111;border:0;border-radius:6px;font-weight:700;cursor:pointer">▶ 开始自动挖矿</button>' +
@@ -1910,7 +1913,7 @@
     renderCfgButtons();
     log('v6.13.14 就绪:进游戏自动开启(点过停止的除外)。');
   }
-  const CFG_DEFS = [['attack', '⚔攻击'], ['boss', '👹大怪'], ['cycle', '🗺️切图'], ['crate', '📦开箱'], ['quest', '🎯任务'], ['post', '🏳️据点'], ['sell', '💰卖钻'], ['relic', '🔮圣物'], ['forge', '🔨升武器'], ['build', '🏠升老家'], ['hire', '👥招募'], ['miners', '⛏派矿工'], ['repair', '🧱修墙'], ['guard', '🏠守家'], ['skipNight', '☀️跳过黑夜'], ['fastWalk', '⚡疾行'], ['teleport', '🌀瞬移挖矿'], ['multiMap', '🔀多图轮切'], ['atk10', '💥伤害×10']];
+  const CFG_DEFS = [['attack', '⚔攻击'], ['boss', '👹大怪'], ['cycle', '🗺️切图'], ['crate', '📦开箱'], ['quest', '🎯任务'], ['post', '🏳️据点'], ['sell', '💰卖钻'], ['relic', '🔮圣物'], ['forge', '🔨升武器'], ['build', '🏠升老家'], ['hire', '👥招募'], ['miners', '⛏派矿工'], ['repair', '🧱修墙'], ['guard', '🏠守家'], ['skipNight', '☀️跳过黑夜'], ['fastWalk', '⚡疾行'], ['teleport', '🌀瞬移挖矿'], ['multiMap', '🔀多图轮切'], ['atk', '💥伤害']];
   // v6.13.14:疾行倍数(旧存档 true/false 自动当 2x/关)
   function fastWalkMul() { const v = bot.cfg.fastWalk; return v === true ? 2 : (typeof v === 'number' && v > 0 ? v : 0); }
   function renderCfgButtons() {
@@ -1924,6 +1927,19 @@
         b.style.cssText = 'flex:1 1 30%;padding:3px 0;font-size:11px;border-radius:5px;cursor:pointer;border:1px solid ' + (m ? '#b8860b' : '#555') + ';background:' + (m ? 'rgba(184,134,11,.25)' : 'rgba(255,255,255,.06)') + ';color:' + (m ? '#ffd75e' : '#999');
         b.addEventListener('click', () => { bot.cfg.fastWalk = m === 0 ? 2 : m === 2 ? 3 : m === 3 ? 4 : 0; saveCfg(); log('开关:' + label + ' → ' + (bot.cfg.fastWalk ? bot.cfg.fastWalk + 'x' : '关')); });
         box.appendChild(b);
+        continue;
+      }
+      if (k === 'atk') { // v6.13.23:伤害开关 + 倍数输入框(用户令:攻击力可以输入数值调整倍数)。倍数存 cfg.atkMul,默认 10;输入框回车或失焦生效,小于 1 或非数字恢复原值。按钮只重绘于开关点击/输入提交,打字时不刷
+        const on = !!bot.cfg.atk, mul = (typeof bot.cfg.atkMul === 'number' && bot.cfg.atkMul >= 1) ? bot.cfg.atkMul : 10;
+        b.textContent = label + (on ? '·开·' + mul + 'x' : '·关');
+        b.style.cssText = 'flex:1 1 30%;padding:3px 0;font-size:11px;border-radius:5px;cursor:pointer;border:1px solid ' + (on ? '#b8860b' : '#555') + ';background:' + (on ? 'rgba(184,134,11,.25)' : 'rgba(255,255,255,.06)') + ';color:' + (on ? '#ffd75e' : '#999');
+        b.addEventListener('click', () => { bot.cfg.atk = !bot.cfg.atk; saveCfg(); log('开关:' + label + ' → ' + (bot.cfg.atk ? '开' : '关')); });
+        box.appendChild(b);
+        const inp = document.createElement('input');
+        inp.type = 'number'; inp.min = '1'; inp.step = '1'; inp.value = mul; inp.title = '伤害倍数,回车或点别处生效';
+        inp.style.cssText = 'flex:1 1 30%;padding:3px 4px;font-size:11px;border-radius:5px;border:1px solid #555;background:rgba(255,255,255,.06);color:#ffd75e;text-align:center';
+        inp.addEventListener('change', () => { const v = parseFloat(inp.value); if (Number.isFinite(v) && v >= 1) { bot.cfg.atkMul = v; saveCfg(); log('开关:💥伤害倍数 → ' + v + 'x'); } else inp.value = bot.cfg.atkMul; });
+        box.appendChild(inp);
         continue;
       }
       const on = !!bot.cfg[k];
@@ -1986,7 +2002,7 @@
         releaseAll();
         try { localStorage.setItem('scb_auto', '1'); } catch (e) {}
         if (elBtn) elBtn.textContent = '⏹ 停止';
-        log('Bot v6.13.22 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
+        log('Bot v6.13.23 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
         bot.tickTimer = setInterval(tick, 100);
         decide();
       }

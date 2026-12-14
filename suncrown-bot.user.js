@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Suncrown 自动挖矿 Bot
 // @namespace    suncrown-bot
-// @version      6.13.26
+// @version      6.13.27
 // @description  烈日王城自动采集:实时游戏状态直读(无存档滞后)+A*级城门绕行+自动招矿工/弩手/派矿工/修墙/升级+后台保活
 // @match        https://suncrown.tapegame.org/*
 // @run-at       document-start
@@ -11,6 +11,7 @@
 // ==/UserScript==
 /*
  * v6.13.5:用户拍板再强打一次峡谷据点(换记账键重新武装,只强打一次)。配合 v6.13.3 抢早出发+v6.13.4 天黑后 10 秒撤退,上次差 3 只,这次应能拿下并记下实测杀速。
+ * v6.13.27:秒杀诊断 + vg 基线修复(用户 2026-12-14 令)。①结算捕获拿服务器认的伤害:hookArenaResult 记 e.dmg(服务器认的),结算日志同时写客户端报的 dealt 和服务器认的,算认的比例——认的/报的 ≈1/倍数 就实锤服务器按存档阵容算伤害上限;没拿到 sec 也记一笔。②rt.dps 上限 20000→500000(10 倍下真实 DPS 约 20–30 万,旧帽让"预计几秒打完"和狙击排序全算错)。③vg 基线修复:只在 vg 和 gathered 都 >0(存档已加载、服务器已回包)后才抓基线,修"本次"显示成累计数。④两处写死版本号改走 VER(就绪日志、启动日志、面板标题),以后改 VER 不会再残留。
  * v6.13.26:vg 表 + fix.inv 日志(用户 2026-12-14 令,回退研究 S2)。①面板新增一行"📊服务器认采集":服务器每次存档回包带 v:{vk,vg}(验证后击杀/采集数),显示累计接受率 vg/gathered 和本次(脚本启动后新增部分,新增采集 ≥20 才显示);vg 是全种类采集验证数(树/石/金/钻全混),不是单算钻石的,看接受率趋势。②包一层游戏存档回包的 onFix(服务器纠正库存的唯一入口):每次 fix.inv 纠正钻石都记一条"🔧服务器纠正库存 fix.inv: 钻 X→Y (±N)",fix.full(整存档重载)也记;原先只看库存涨跌,小额纠正常被其他进账掩盖(静默)。
  * v6.13.25:大怪发现零间隔(用户 2026-12-14 令:找到怪和打之间尽量不要有任何间隔)。分片快扫改四扇区并行拉:原先每轮只拉一个扇区,全图一圈要 4 次请求(约 0.4–0.8 秒);并行后一圈只要一次往返,发现延迟降到一次请求的时间。某扇区失败(限流/超时)只影响该扇区,下轮重拉。注意:请求量涨到约 4 倍,看有没有限流。
  * v6.13.24:大怪抢怪四处(用户 2026-12-14 令:改了攻击力不用过滤、所有怪直接上找最高级的打;跳过进场前存档直接调 bossStart;记下进场失败的真实原因)。①狙击判定:血量上限取消(原血>10 万不进),等级优先、同级按预计击杀耗时最短。②进场直调 bossStart:tryEnterBoss/tryEnterWorldBoss 改调 w.net.bossStart 再调 game.startArena,跳过游戏原入口的 flush 存档(省约半秒到 1 秒);直调不可用时回退原入口。③进场被拒记原因:直调失败时日志写服务器返回的状态码/错误码(如 404/not_found=怪已死)。④进场快照撤退已删:原 v6.11 快照血量>10 万 5 秒内撤退,10 倍伤害下高血怪也能打、且直调拿到的已是服务器新鲜血量,撤退会浪费一次进场;打不死就打满到时结束。注意:服务器可能拿存档阵容算伤害上限,改完看 cut 有没有变多。
@@ -134,7 +135,7 @@
  */
 (function () {
   'use strict';
-  const VER = '6.13.26';
+  const VER = '6.13.27';
 
   // ---------- 1. document-start:捕获游戏内部实例(必须赶在游戏初始化前) ----------
   const REFS = (window.__SCB_REFS__ = window.__SCB_REFS__ || { game: null, hud: null, world: null, market: null });
@@ -318,7 +319,8 @@
       // v6.13.26 vg 表(用户 2026-12-14 令):服务器每次存档回包带 v:{vk,vg}(验证后击杀/采集数),客户端存 J.vg/J.vk;vg 是全种类采集验证数(树/石/金/钻全混),不是单算钻石的——看接受率趋势,不当钻石单项口径。vg0/gathered0 是本次脚本启动后的基线,用来算"本次"接受率
       if (typeof g.vg === 'number' && Number.isFinite(g.vg)) bot.vg = g.vg;
       if (typeof g.gathered === 'number' && Number.isFinite(g.gathered)) bot.gathered = g.gathered;
-      if (typeof bot.vg0 !== 'number' && typeof bot.vg === 'number' && typeof bot.gathered === 'number') { bot.vg0 = bot.vg; bot.gathered0 = bot.gathered; }
+      // v6.13.27 vg 基线修复:存档还没加载完时 vg/gathered 都是 0,旧写法在那一刻抓基线(0/0),导致"本次"显示成累计数。只在两者都 >0(存档已加载、服务器已回包)后才抓基线
+      if (typeof bot.vg0 !== 'number' && typeof bot.vg === 'number' && bot.vg > 0 && typeof bot.gathered === 'number' && bot.gathered > 0) { bot.vg0 = bot.vg; bot.gathered0 = bot.gathered; }
       bot.pos.x = hero.x; bot.pos.z = hero.z;
       bot.live = true;
       return true;
@@ -957,14 +959,21 @@
     const orig = hud.arenaResult.bind(hud);
     hud.arenaResult = function (e) {
       try {
-        const r = { killed: !!e.killed, gone: !!e.gone, err: !!e.err, reason: e.reason || '', sec: (typeof e.sec === 'number' ? e.sec : null), lv: e.lv, world: !!e.world, at: Date.now(), bossId: rt.currentBossId };
+        // v6.13.27 秒杀诊断(用户 2026-12-14 令):拿服务器回包的 e.dmg(服务器认的伤害),和客户端报的 dealt 对比算认的比例——认的/报的 ≈1/倍数 就实锤服务器按存档阵容算伤害上限,倍数再高也没用
+        const r = { killed: !!e.killed, gone: !!e.gone, err: !!e.err, reason: e.reason || '', sec: (typeof e.sec === 'number' ? e.sec : null), lv: e.lv, world: !!e.world, at: Date.now(), bossId: rt.currentBossId, dmgCredited: (typeof e.dmg === 'number' ? e.dmg : null), dealt: Math.round(rt.lastFightDealt || 0) };
         rt.lastResult = r;
         if (r.sec && r.sec > 0 && rt.lastFightDealt > 0) {
           const m = Math.round(rt.lastFightDealt / r.sec);
           if (m > 0) {
-            rt.dps = Math.max(1000, Math.min(20000, Math.round(rt.dps * 0.7 + m * 0.3)));
-            log('📏 大怪战结算:本场伤害 ' + Math.round(rt.lastFightDealt) + ',用时 ' + r.sec + 's,实测有效 DPS 约 ' + m + '/秒(狙击阈值已按 DPS ' + rt.dps + ' 重算)');
+            // v6.13.27:rt.dps 上限 20000→500000(10 倍下真实 DPS 约 20–30 万,旧帽让"预计几秒打完"和狙击排序全算错)
+            rt.dps = Math.max(1000, Math.min(500000, Math.round(rt.dps * 0.7 + m * 0.3)));
+            let s = '📏 大怪战结算:本场伤害 ' + Math.round(rt.lastFightDealt) + ',用时 ' + r.sec + 's,实测有效 DPS 约 ' + m + '/秒(狙击阈值已按 DPS ' + rt.dps + ' 重算)';
+            if (typeof r.dmgCredited === 'number') s += ',服务器认 ' + Math.round(r.dmgCredited) + '(认的 ' + Math.round(r.dmgCredited / rt.lastFightDealt * 100) + '%)';
+            log(s);
           }
+        } else if (typeof r.dmgCredited === 'number' && rt.lastFightDealt > 0) {
+          // 没拿到 sec 也记一笔认的比例(只读诊断)
+          log('📏 大怪战结算:本场伤害 ' + Math.round(rt.lastFightDealt) + ',服务器认 ' + Math.round(r.dmgCredited) + '(认的 ' + Math.round(r.dmgCredited / rt.lastFightDealt * 100) + '%)');
         }
         // cut:本地杀了(reason=kill)但服务器没认(!killed),且不是被抢(!gone)也不是网络错(!err) → 怪还剩一丝血,马上补刀(最多 2 次)
         if (!r.world && r.reason === 'kill' && !r.killed && !r.gone && !r.err && rt.currentBossId) {
@@ -1922,7 +1931,7 @@
     p.style.cssText = 'position:fixed;left:10px;bottom:10px;z-index:99999;width:308px;background:rgba(12,14,20,.92);color:#e8e6df;border:1px solid #b8860b;border-radius:10px;font:12px/1.5 system-ui,sans-serif;padding:8px 10px;box-shadow:0 4px 18px rgba(0,0,0,.5)';
     p.innerHTML =
       '<div id="scb-head" style="display:flex;justify-content:space-between;align-items:center;cursor:move;user-select:none">' +
-      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.13.26</b>' +
+      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v' + VER + '</b>' +
       '<span id="scb-fold" style="cursor:pointer;padding:0 6px;color:#ffd75e">—</span></div>' +
       '<div id="scb-body">' +
       '<button id="scb-btn" style="width:100%;margin:6px 0;padding:6px;background:#b8860b;color:#111;border:0;border-radius:6px;font-weight:700;cursor:pointer">▶ 开始自动挖矿</button>' +
@@ -1960,7 +1969,7 @@
     });
     head.addEventListener('pointerup', () => { drag = null; });
     renderCfgButtons();
-    log('v6.13.14 就绪:进游戏自动开启(点过停止的除外)。');
+    log('v' + VER + ' 就绪:进游戏自动开启(点过停止的除外)。'); // v6.13.27:旧写法把版本号写死成 v6.13.14,以后改 VER 不会再残留
   }
   const CFG_DEFS = [['attack', '⚔攻击'], ['boss', '👹大怪'], ['cycle', '🗺️切图'], ['crate', '📦开箱'], ['quest', '🎯任务'], ['post', '🏳️据点'], ['sell', '💰卖钻'], ['relic', '🔮圣物'], ['forge', '🔨升武器'], ['build', '🏠升老家'], ['hire', '👥招募'], ['miners', '⛏派矿工'], ['repair', '🧱修墙'], ['guard', '🏠守家'], ['skipNight', '☀️跳过黑夜'], ['fastWalk', '⚡疾行'], ['teleport', '🌀瞬移挖矿'], ['multiMap', '🔀多图轮切'], ['atk', '💥伤害']];
   // v6.13.14:疾行倍数(旧存档 true/false 自动当 2x/关)
@@ -2062,7 +2071,7 @@
         releaseAll();
         try { localStorage.setItem('scb_auto', '1'); } catch (e) {}
         if (elBtn) elBtn.textContent = '⏹ 停止';
-        log('Bot v6.13.26 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
+        log('Bot v' + VER + ' 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个'); // v6.13.27:版本号走 VER,不再写死
         bot.tickTimer = setInterval(tick, 100);
         decide();
       }

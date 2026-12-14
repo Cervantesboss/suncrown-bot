@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Suncrown 自动挖矿 Bot
 // @namespace    suncrown-bot
-// @version      6.13.24
+// @version      6.13.25
 // @description  烈日王城自动采集:实时游戏状态直读(无存档滞后)+A*级城门绕行+自动招矿工/弩手/派矿工/修墙/升级+后台保活
 // @match        https://suncrown.tapegame.org/*
 // @run-at       document-start
@@ -11,6 +11,7 @@
 // ==/UserScript==
 /*
  * v6.13.5:用户拍板再强打一次峡谷据点(换记账键重新武装,只强打一次)。配合 v6.13.3 抢早出发+v6.13.4 天黑后 10 秒撤退,上次差 3 只,这次应能拿下并记下实测杀速。
+ * v6.13.25:大怪发现零间隔(用户 2026-12-14 令:找到怪和打之间尽量不要有任何间隔)。分片快扫改四扇区并行拉:原先每轮只拉一个扇区,全图一圈要 4 次请求(约 0.4–0.8 秒);并行后一圈只要一次往返,发现延迟降到一次请求的时间。某扇区失败(限流/超时)只影响该扇区,下轮重拉。注意:请求量涨到约 4 倍,看有没有限流。
  * v6.13.24:大怪抢怪四处(用户 2026-12-14 令:改了攻击力不用过滤、所有怪直接上找最高级的打;跳过进场前存档直接调 bossStart;记下进场失败的真实原因)。①狙击判定:血量上限取消(原血>10 万不进),等级优先、同级按预计击杀耗时最短。②进场直调 bossStart:tryEnterBoss/tryEnterWorldBoss 改调 w.net.bossStart 再调 game.startArena,跳过游戏原入口的 flush 存档(省约半秒到 1 秒);直调不可用时回退原入口。③进场被拒记原因:直调失败时日志写服务器返回的状态码/错误码(如 404/not_found=怪已死)。④进场快照撤退已删:原 v6.11 快照血量>10 万 5 秒内撤退,10 倍伤害下高血怪也能打、且直调拿到的已是服务器新鲜血量,撤退会浪费一次进场;打不死就打满到时结束。注意:服务器可能拿存档阵容算伤害上限,改完看 cut 有没有变多。
  * v6.13.23:两处(用户 2026-12-14 令:不打 5 级以下大怪;攻击力可以输入数值调整倍数)。①狙击判定加等级过滤:Lv<5 直接跳过(原“低级抢进”分支删掉),只打 Lv5+;cut 补刀也加同级过滤;世界首领走单独通道(lv:0 直进)不受影响。②伤害倍数可输入:开关改名 atk、倍数存 cfg.atkMul(默认 10),面板「💥伤害」按钮旁加数字输入框,回车或失焦生效(<1 或非数字恢复原值);强制逻辑按当前倍数算,日志写实际倍数。
  * v6.13.22:伤害 10x(用户 2026-12-14 令:仅主角的话搞个 10 倍)。3x 改 10x,开关改名 atk10、标签「💥伤害×10」,其余同 v6.13.21(按武器序号记底值、伤害与采集都 ×10、关时还原、只改主角武器)。
@@ -132,7 +133,7 @@
  */
 (function () {
   'use strict';
-  const VER = '6.13.24';
+  const VER = '6.13.25';
 
   // ---------- 1. document-start:捕获游戏内部实例(必须赶在游戏初始化前) ----------
   const REFS = (window.__SCB_REFS__ = window.__SCB_REFS__ || { game: null, hud: null, world: null, market: null });
@@ -838,7 +839,7 @@
     rt.lastScan = now; rt.scanBusy = true;
     bossScan().catch(() => {}).finally(() => { rt.scanBusy = false; });
   }
-  // 全图分片快扫(v6.4,v6.5.1 调参;v6.12.3 白天 200ms→100ms/扇区,全图约 0.4 秒一圈):大怪要抢,慢了就没了
+  // 全图分片快扫(v6.4,v6.5.1 调参;v6.12.3 白天 200ms→100ms/扇区;v6.13.25 四扇区并行):大怪要抢,慢了就没了
   function bossSweep() {
     const w = worldRef(), rt = bot.bossRt;
     if (!w || rt.sweepBusy) return;
@@ -860,18 +861,25 @@
     }
     rt.sweepBusy = true;
     const SECTORS = [[30, 30], [90, 30], [30, 90], [90, 90]];
-    const sec = SECTORS[rt.sectorIdx % SECTORS.length]; rt.sectorIdx++;
-    withTimeout(w.net.worldArea(sec[0], sec[1], 40), 5000).then(res => {
-      try { w.merge(res); } catch (e) {}
-      trackBossHp(res && Array.isArray(res.bosses) ? res.bosses : []); // v6.11:只用本轮刚拉回的扇区数据记血量(合图后的全表含 stale 扇区,会把没刷新误判成停手)
-      const all = (w.data && Array.isArray(w.data.bosses)) ? w.data.bosses.filter(b => b && b.hp > 0) : [];
-      const aliveIds = new Set(all.map(b => b.id));
-      for (const id of [...rt.hpHist.keys()]) { if (!aliveIds.has(id)) rt.hpHist.delete(id); } // 死了的怪清掉血量记录
-      if (all.length !== rt.lastBossCount) {
-        rt.lastBossCount = all.length;
-        if (all.length) log('👹 大地图现有大怪 ' + all.length + ' 只(' + all.map(b => 'Lv' + b.lv).join('/') + ')');
-      }
-      if (bot.cfg.boss && bot.live && !bot.busy) instantBossCheck(); // v6.12.3:发现就进——扇区数据一回来立刻跑狙击判定,不等下一 tick(省最多 100ms)
+    // v6.13.25 四扇区并行拉(用户令:找到怪和打之间尽量不要有任何间隔)。原先每轮只拉一个扇区,全图一圈要 4 次请求(约 0.4–0.8 秒);并行后一圈只要一次往返,发现延迟降到一次请求的时间。某扇区失败(限流/超时)只影响该扇区,allSettled 保证其余扇区照常处理、下轮重拉
+    Promise.allSettled(SECTORS.map(sec => withTimeout(w.net.worldArea(sec[0], sec[1], 40), 5000))).then(results => {
+      try {
+        let freshBosses = [];
+        for (const r of results) {
+          if (r.status !== 'fulfilled' || !r.value) continue;
+          try { w.merge(r.value); } catch (e) {}
+          if (Array.isArray(r.value.bosses)) freshBosses = freshBosses.concat(r.value.bosses);
+        }
+        trackBossHp(freshBosses); // v6.11:只用本轮刚拉回的扇区数据记血量(合图后的全表含 stale 扇区,会把没刷新误判成停手)
+        const all = (w.data && Array.isArray(w.data.bosses)) ? w.data.bosses.filter(b => b && b.hp > 0) : [];
+        const aliveIds = new Set(all.map(b => b.id));
+        for (const id of [...rt.hpHist.keys()]) { if (!aliveIds.has(id)) rt.hpHist.delete(id); } // 死了的怪清掉血量记录
+        if (all.length !== rt.lastBossCount) {
+          rt.lastBossCount = all.length;
+          if (all.length) log('👹 大地图现有大怪 ' + all.length + ' 只(' + all.map(b => 'Lv' + b.lv).join('/') + ')');
+        }
+        if (bot.cfg.boss && bot.live && !bot.busy) instantBossCheck(); // v6.12.3:发现就进——扇区数据一回来立刻跑狙击判定,不等下一 tick(省最多 100ms)
+      } catch (e) {}
     }).catch(() => {}).finally(() => { rt.sweepBusy = false; });
   }
   // ---------- 10.5b 残血狙击(v6.11):血量追踪 + DPS 自校准 + 狙击判定 ----------
@@ -1883,7 +1891,7 @@
     p.style.cssText = 'position:fixed;left:10px;bottom:10px;z-index:99999;width:308px;background:rgba(12,14,20,.92);color:#e8e6df;border:1px solid #b8860b;border-radius:10px;font:12px/1.5 system-ui,sans-serif;padding:8px 10px;box-shadow:0 4px 18px rgba(0,0,0,.5)';
     p.innerHTML =
       '<div id="scb-head" style="display:flex;justify-content:space-between;align-items:center;cursor:move;user-select:none">' +
-      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.13.24</b>' +
+      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.13.25</b>' +
       '<span id="scb-fold" style="cursor:pointer;padding:0 6px;color:#ffd75e">—</span></div>' +
       '<div id="scb-body">' +
       '<button id="scb-btn" style="width:100%;margin:6px 0;padding:6px;background:#b8860b;color:#111;border:0;border-radius:6px;font-weight:700;cursor:pointer">▶ 开始自动挖矿</button>' +
@@ -2012,7 +2020,7 @@
         releaseAll();
         try { localStorage.setItem('scb_auto', '1'); } catch (e) {}
         if (elBtn) elBtn.textContent = '⏹ 停止';
-        log('Bot v6.13.24 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
+        log('Bot v6.13.25 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
         bot.tickTimer = setInterval(tick, 100);
         decide();
       }

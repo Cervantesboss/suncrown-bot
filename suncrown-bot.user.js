@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Suncrown 自动挖矿 Bot
 // @namespace    suncrown-bot
-// @version      6.13.28
+// @version      6.13.29
 // @description  烈日王城自动采集:实时游戏状态直读(无存档滞后)+A*级城门绕行+自动招矿工/弩手/派矿工/修墙/升级+后台保活
 // @match        https://suncrown.tapegame.org/*
 // @run-at       document-start
@@ -12,6 +12,7 @@
 /*
  * v6.13.5:用户拍板再强打一次峡谷据点(换记账键重新武装,只强打一次)。配合 v6.13.3 抢早出发+v6.13.4 天黑后 10 秒撤退,上次差 3 只,这次应能拿下并记下实测杀速。
  * v6.13.28:击杀奖励定量(2026-12-14 晚,接 v6.13.27 实测的诊断盲区:hook 没拿 e.got,杀一只到底给几颗钻只能估算)。hookArenaResult 记 e.got(服务器回包的实际奖励,got.gem=钻、got.gold=金;报错时 got={});击杀时日志写"💎 大怪奖励:LvX 钻 +N(金 +M)",没给钻也写 +0 以区分"杀了没给"和"没杀";gone 时写实际拿到的金币数;累计 gotGemTotal/killCount(本次启动累计击杀奖励钻)。
+ * v6.13.29:金宝箱和钻石矿同权重(用户 2026-12-14 令:这种箱子有钻,和矿一样权重)。源码核实:金宝箱(chest)开箱走服务器 econ(客户端只发 open 事件,奖励服务器算),游戏 haveGemB 明文列 gold chests 为绑定钻来源(任务/签到/通行证/排名/金宝箱/VIP 礼包/充值奖励/礼包);客户端掉落表 chest:{gold:10,weapon:.4} 只写了金币+40%武器,每只到底给几颗绑定钻源码看不到;钻石矿仍是唯一出可交易钻的节点。改法:pickTarget 钻石候选池加宝箱(和矿同分 距离-16,矿另有矿群加分),BONUS chest 12→16;decide/cycleStep/看门狗的"本图还有钻石矿"判定也把宝箱算进去(有活宝箱就不切图、不回家待命);毛计数仍只数钻石矿(宝箱给的是绑定钻,不进可交易,不污染毛净差)。
  * v6.13.27:秒杀诊断 + vg 基线修复(用户 2026-12-14 令)。①结算捕获拿服务器认的伤害:hookArenaResult 记 e.dmg(服务器认的),结算日志同时写客户端报的 dealt 和服务器认的,算认的比例——认的/报的 ≈1/倍数 就实锤服务器按存档阵容算伤害上限;没拿到 sec 也记一笔。②rt.dps 上限 20000→500000(10 倍下真实 DPS 约 20–30 万,旧帽让"预计几秒打完"和狙击排序全算错)。③vg 基线修复:只在 vg 和 gathered 都 >0(存档已加载、服务器已回包)后才抓基线,修"本次"显示成累计数。④两处写死版本号改走 VER(就绪日志、启动日志、面板标题),以后改 VER 不会再残留。
  * v6.13.26:vg 表 + fix.inv 日志(用户 2026-12-14 令,回退研究 S2)。①面板新增一行"📊服务器认采集":服务器每次存档回包带 v:{vk,vg}(验证后击杀/采集数),显示累计接受率 vg/gathered 和本次(脚本启动后新增部分,新增采集 ≥20 才显示);vg 是全种类采集验证数(树/石/金/钻全混),不是单算钻石的,看接受率趋势。②包一层游戏存档回包的 onFix(服务器纠正库存的唯一入口):每次 fix.inv 纠正钻石都记一条"🔧服务器纠正库存 fix.inv: 钻 X→Y (±N)",fix.full(整存档重载)也记;原先只看库存涨跌,小额纠正常被其他进账掩盖(静默)。
  * v6.13.25:大怪发现零间隔(用户 2026-12-14 令:找到怪和打之间尽量不要有任何间隔)。分片快扫改四扇区并行拉:原先每轮只拉一个扇区,全图一圈要 4 次请求(约 0.4–0.8 秒);并行后一圈只要一次往返,发现延迟降到一次请求的时间。某扇区失败(限流/超时)只影响该扇区,下轮重拉。注意:请求量涨到约 4 倍,看有没有限流。
@@ -136,7 +137,7 @@
  */
 (function () {
   'use strict';
-  const VER = '6.13.28';
+  const VER = '6.13.29';
 
   // ---------- 1. document-start:捕获游戏内部实例(必须赶在游戏初始化前) ----------
   const REFS = (window.__SCB_REFS__ = window.__SCB_REFS__ || { game: null, hud: null, world: null, market: null });
@@ -549,20 +550,21 @@
     const clusterBonus = n => { let c = 0; for (const m of alive) { if (m !== n && m.kind === 'gem' && Math.hypot(m.x - n.x, m.z - n.z) <= 14) c++; } return Math.min(c, 4) * 3; };
     const food = st.hero.food;
     if (food >= 15) {
-      const gems = alive.filter(n => n.kind === 'gem');
+      // v6.13.29:金宝箱进钻石候选池,和矿同权重(宝箱出绑定钻)
+      const gems = alive.filter(n => n.kind === 'gem' || n.kind === 'chest');
       if (gems.length) {
         // v6.10 顺路开箱:宝箱/木箱就在脚边(8 格内)先顺手敲掉,不绕远路;宝箱优先(40% 出武器,木箱 14%)
         if (bot.cfg.crate) {
           const boxes = alive.filter(n => (n.kind === 'chest' || n.kind === 'crate') && Math.hypot(n.x - bot.pos.x, n.z - bot.pos.z) <= 8);
           if (boxes.length) { boxes.sort((a, b) => ((a.kind === 'chest' ? 0 : 1) - (b.kind === 'chest' ? 0 : 1)) || (Math.hypot(a.x - bot.pos.x, a.z - bot.pos.z) - Math.hypot(b.x - bot.pos.x, b.z - bot.pos.z))); return boxes[0]; }
         }
-        gems.sort((a, b) => (Math.hypot(a.x - bot.pos.x, a.z - bot.pos.z) - clusterBonus(a)) - (Math.hypot(b.x - bot.pos.x, b.z - bot.pos.z) - clusterBonus(b)));
+        gems.sort((a, b) => (Math.hypot(a.x - bot.pos.x, a.z - bot.pos.z) - (a.kind === 'gem' ? clusterBonus(a) : 0)) - (Math.hypot(b.x - bot.pos.x, b.z - bot.pos.z) - (b.kind === 'gem' ? clusterBonus(b) : 0)));
         return gems[0];
       }
     }
     let pool = alive;
     if (food < 15) { const palms = alive.filter(n => n.kind === 'palm'); if (palms.length) pool = palms; }
-    const BONUS = { gem: 16, chest: 12, gold: 7, crate: 3, tree: 0, rock: 0, palm: 0 };
+    const BONUS = { gem: 16, chest: 16, gold: 7, crate: 3, tree: 0, rock: 0, palm: 0 };
     let best = null, bestScore = 1e9;
     for (const n of pool) {
       const score = Math.hypot(n.x - bot.pos.x, n.z - bot.pos.z) - (BONUS[n.kind] || 0) - (n.kind === 'gem' ? clusterBonus(n) : 0);
@@ -584,16 +586,16 @@
         // v6.13.9 守家关:路过营地只做一次轻家务(不修墙),不进 home 模式;血<45 在营地等回血再出门;钻石采空就在营地等 cycleStep 切图,不出去砍树挖石;有钻石就直接出门(夜里也采)
         if (!bot.homeStay) { bot.homeStay = true; homeChores(true); }
         if (st.hero.hp < 45) { bot.mode = 'idle'; bot.modeT = 0; return; }
-        if (bot.cfg.cycle && !bot.nodes.some(n => n.kind === 'gem' && n.alive !== false && !(bot.blacklist.get(n.id) > Date.now()))) { bot.mode = 'idle'; bot.modeT = 0; return; }
+        if (bot.cfg.cycle && !bot.nodes.some(n => (n.kind === 'gem' || n.kind === 'chest') && n.alive !== false && !(bot.blacklist.get(n.id) > Date.now()))) { bot.mode = 'idle'; bot.modeT = 0; return; }
       } else {
         // 在营地:家务还没干完先干家务;干完必须放行出门(v6.7.1 修复:旧写法无条件回家务,主角白天被困家里)
         if (!bot.homeStay) { bot.mode = 'home'; bot.modeT = 0; homeChores(); return; }
-        if (bot.cfg.cycle && !bot.nodes.some(n => n.kind === 'gem' && n.alive !== false && !(bot.blacklist.get(n.id) > Date.now()))) { bot.mode = 'home'; bot.modeT = 0; return; } // 本图钻石采空:在家等 cycleStep 切图,不出去砍树挖石
+        if (bot.cfg.cycle && !bot.nodes.some(n => (n.kind === 'gem' || n.kind === 'chest') && n.alive !== false && !(bot.blacklist.get(n.id) > Date.now()))) { bot.mode = 'home'; bot.modeT = 0; return; } // 本图钻石采空:在家等 cycleStep 切图,不出去砍树挖石
       }
     }
     // v6.7 切图循环:本图钻石矿采空了就回营切图(而不是去砍树挖石头耗时间)
     if (bot.cfg.cycle && (st.phase === 'day' || !guardOn()) && Math.hypot(bot.pos.x, bot.pos.z) >= CAMP_R) { // v6.13.9:守家关时夜里钻石采空也回营等天亮切图,别在野外砍树耗到天亮
-      const gemAlive = bot.nodes.some(n => n.kind === 'gem' && n.alive !== false && !(bot.blacklist.get(n.id) > Date.now()));
+      const gemAlive = bot.nodes.some(n => (n.kind === 'gem' || n.kind === 'chest') && n.alive !== false && !(bot.blacklist.get(n.id) > Date.now()));
       if (!gemAlive) { goHome('切图循环:本图钻石采完,回营切图'); return; }
     }
     const t = pickTarget();
@@ -1150,7 +1152,7 @@
     if (st.phase !== 'day') return; // 只能白天切
     if (Math.hypot(bot.pos.x, bot.pos.z) >= CAMP_R) {
       // v6.13.13:钻石采空直接切(用户令)——游戏切图要求人在营地(travelOk 含 inCamp),采空后不等走回去,直接把主角瞬移到营地(0,2)再切;没采空不动,等回营再说。瞬移改坐标,服务端是否校验移速不清楚
-      const gemAlivePre = bot.nodes.some(n => n.kind === 'gem' && n.alive !== false);
+      const gemAlivePre = bot.nodes.some(n => (n.kind === 'gem' || n.kind === 'chest') && n.alive !== false);
       if (!gemAlivePre && st.phase === 'day' && !g.arena && !g.down) {
         try { g.hero.x = 0; g.hero.z = 2; bot.pos.x = 0; bot.pos.z = 2; } catch (e) {}
         bot.route = []; bot.target = null; bot.mode = 'idle'; bot.modeT = 0;
@@ -1182,7 +1184,7 @@
     }
     const best = chapters[chapters.length - 1]; // 收益最大=最高章=最新地图(用户 2026-12-11 口径:做 1 3 最高章)
     const nextCh = () => { const idx = chapters.indexOf(g.ch); if (idx < 0) return best; return chapters[(idx + 1) % chapters.length]; }; // 轮切下一章,到头回第一章
-    const gemAlive = bot.nodes.some(n => n.kind === 'gem' && n.alive !== false);
+    const gemAlive = bot.nodes.some(n => (n.kind === 'gem' || n.kind === 'chest') && n.alive !== false);
     const inDawnWindow = rt.dawnPending && now - rt.dawnAt >= 1000; // v6.13.11:天亮后 1 秒就切,不限 15 秒窗口——待切标志一直挂着,在营地就 1 秒一试直到切成;夜里清标志
     let target = null, why = '';
     // 规则 3:天黑前切回收益最大(最高章)——白天剩≤25 秒且不在最高章,就切回最高章守夜;天黑前切不拦 left<40(守夜不出去,切完就待在营地);v6.13.9:守家关时停用,不用回最高章守夜
@@ -1791,7 +1793,7 @@
             decide();
           }
           sr.x = bot.pos.x; sr.z = bot.pos.z; sr.at = nowW;
-        } else if ((bot.mode === 'home' || bot.mode === 'idle') && inCamp && st.phase === 'day' && st.left > 20 && !bot.busy && idleMs > 10000 && bot.nodes.some(n => n.kind === 'gem' && n.alive !== false && !(bot.blacklist.get(n.id) > nowW))) {
+        } else if ((bot.mode === 'home' || bot.mode === 'idle') && inCamp && st.phase === 'day' && st.left > 20 && !bot.busy && idleMs > 10000 && bot.nodes.some(n => (n.kind === 'gem' || n.kind === 'chest') && n.alive !== false && !(bot.blacklist.get(n.id) > nowW))) {
           log('⚠️ 在家站桩不动 10 秒(白天剩 ' + Math.round(st.left) + ' 秒,本图还有钻石矿),强制出门挖矿');
           forceGoMine('站桩 10 秒'); // v6.13.8:直接强制出门,不走 decide()(decide 会因 homeStay false 又按回 home 干家务)
           sr.x = bot.pos.x; sr.z = bot.pos.z; sr.at = nowW;

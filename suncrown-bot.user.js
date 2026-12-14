@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Suncrown 自动挖矿 Bot
 // @namespace    suncrown-bot
-// @version      6.13.25
+// @version      6.13.26
 // @description  烈日王城自动采集:实时游戏状态直读(无存档滞后)+A*级城门绕行+自动招矿工/弩手/派矿工/修墙/升级+后台保活
 // @match        https://suncrown.tapegame.org/*
 // @run-at       document-start
@@ -11,6 +11,7 @@
 // ==/UserScript==
 /*
  * v6.13.5:用户拍板再强打一次峡谷据点(换记账键重新武装,只强打一次)。配合 v6.13.3 抢早出发+v6.13.4 天黑后 10 秒撤退,上次差 3 只,这次应能拿下并记下实测杀速。
+ * v6.13.26:vg 表 + fix.inv 日志(用户 2026-12-14 令,回退研究 S2)。①面板新增一行"📊服务器认采集":服务器每次存档回包带 v:{vk,vg}(验证后击杀/采集数),显示累计接受率 vg/gathered 和本次(脚本启动后新增部分,新增采集 ≥20 才显示);vg 是全种类采集验证数(树/石/金/钻全混),不是单算钻石的,看接受率趋势。②包一层游戏存档回包的 onFix(服务器纠正库存的唯一入口):每次 fix.inv 纠正钻石都记一条"🔧服务器纠正库存 fix.inv: 钻 X→Y (±N)",fix.full(整存档重载)也记;原先只看库存涨跌,小额纠正常被其他进账掩盖(静默)。
  * v6.13.25:大怪发现零间隔(用户 2026-12-14 令:找到怪和打之间尽量不要有任何间隔)。分片快扫改四扇区并行拉:原先每轮只拉一个扇区,全图一圈要 4 次请求(约 0.4–0.8 秒);并行后一圈只要一次往返,发现延迟降到一次请求的时间。某扇区失败(限流/超时)只影响该扇区,下轮重拉。注意:请求量涨到约 4 倍,看有没有限流。
  * v6.13.24:大怪抢怪四处(用户 2026-12-14 令:改了攻击力不用过滤、所有怪直接上找最高级的打;跳过进场前存档直接调 bossStart;记下进场失败的真实原因)。①狙击判定:血量上限取消(原血>10 万不进),等级优先、同级按预计击杀耗时最短。②进场直调 bossStart:tryEnterBoss/tryEnterWorldBoss 改调 w.net.bossStart 再调 game.startArena,跳过游戏原入口的 flush 存档(省约半秒到 1 秒);直调不可用时回退原入口。③进场被拒记原因:直调失败时日志写服务器返回的状态码/错误码(如 404/not_found=怪已死)。④进场快照撤退已删:原 v6.11 快照血量>10 万 5 秒内撤退,10 倍伤害下高血怪也能打、且直调拿到的已是服务器新鲜血量,撤退会浪费一次进场;打不死就打满到时结束。注意:服务器可能拿存档阵容算伤害上限,改完看 cut 有没有变多。
  * v6.13.23:两处(用户 2026-12-14 令:不打 5 级以下大怪;攻击力可以输入数值调整倍数)。①狙击判定加等级过滤:Lv<5 直接跳过(原“低级抢进”分支删掉),只打 Lv5+;cut 补刀也加同级过滤;世界首领走单独通道(lv:0 直进)不受影响。②伤害倍数可输入:开关改名 atk、倍数存 cfg.atkMul(默认 10),面板「💥伤害」按钮旁加数字输入框,回车或失焦生效(<1 或非数字恢复原值);强制逻辑按当前倍数算,日志写实际倍数。
@@ -133,7 +134,7 @@
  */
 (function () {
   'use strict';
-  const VER = '6.13.25';
+  const VER = '6.13.26';
 
   // ---------- 1. document-start:捕获游戏内部实例(必须赶在游戏初始化前) ----------
   const REFS = (window.__SCB_REFS__ = window.__SCB_REFS__ || { game: null, hud: null, world: null, market: null });
@@ -248,8 +249,34 @@
     }
   }
 
+  // v6.13.26 fix.inv 日志(用户 2026-12-14 令:vg 表 + fix.inv 日志)。包一层游戏存档回包的 onFix(服务器纠正库存的唯一入口,send() 里 r.fix 到达时调):纠正前先读客户端库存、纠正值从 e.inv 取,钻石变了就记一条;原先只看库存涨跌,小额纠正常被其他进账掩盖(静默)。游戏初始化后才把 onFix 从空函数换成真处理(np),每 tick 凭标记重检,被游戏覆盖后下一 tick 会重新包上
+  function ensureFixHook() {
+    try {
+      const net = (REFS.world && REFS.world.net) || (REFS.hud && REFS.hud.net) || (REFS.market && REFS.market.net) || null;
+      if (!net || typeof net.onFix !== 'function' || net.onFix.__scbWrapped) return;
+      const orig = net.onFix;
+      const wrapped = function(e) {
+        try {
+          if (e && e.inv) {
+            const g = REFS.game;
+            const before = (g && g.inv && typeof g.inv.gem === 'number') ? g.inv.gem : null;
+            const after = (typeof e.inv.gem === 'number') ? e.inv.gem : null;
+            if (before !== null && after !== null && after !== before) {
+              log('🔧服务器纠正库存 fix.inv: 钻 ' + before + '→' + after + ' (' + (after - before > 0 ? '+' : '') + (after - before) + ')');
+            }
+          } else if (e && e.full) {
+            log('🔧服务器纠正: 整存档重载 fix.full');
+          }
+        } catch (err) {}
+        return orig.call(this, e);
+      };
+      wrapped.__scbWrapped = true;
+      net.onFix = wrapped;
+    } catch (err) {}
+  }
   // ---------- 4. 状态获取:实时直读优先,存档回退 ----------
   function refreshLive() {
+    ensureFixHook();
     const g = REFS.game;
     if (!g || !g.hero || typeof g.hero.x !== 'number') { bot.live = false; return false; }
     try {
@@ -288,6 +315,10 @@
       const trad = (g.inv && g.inv.gem) || 0;
       if (typeof bot.lastGem === 'number' && trad < bot.lastGem - 1 && trad >= bot.lastGem - 50 && Date.now() - (bot.lastListAt || 0) > 120000 && Date.now() - (bot.lastRbWarnAt || 0) > 60000) { bot.lastRbWarnAt = Date.now(); log('⚠ 钻石回退:' + bot.lastGem + '→' + trad + '(-' + (bot.lastGem - trad) + '),疑似服务器覆写/另一会话'); }
       bot.lastGem = trad;
+      // v6.13.26 vg 表(用户 2026-12-14 令):服务器每次存档回包带 v:{vk,vg}(验证后击杀/采集数),客户端存 J.vg/J.vk;vg 是全种类采集验证数(树/石/金/钻全混),不是单算钻石的——看接受率趋势,不当钻石单项口径。vg0/gathered0 是本次脚本启动后的基线,用来算"本次"接受率
+      if (typeof g.vg === 'number' && Number.isFinite(g.vg)) bot.vg = g.vg;
+      if (typeof g.gathered === 'number' && Number.isFinite(g.gathered)) bot.gathered = g.gathered;
+      if (typeof bot.vg0 !== 'number' && typeof bot.vg === 'number' && typeof bot.gathered === 'number') { bot.vg0 = bot.vg; bot.gathered0 = bot.gathered; }
       bot.pos.x = hero.x; bot.pos.z = hero.z;
       bot.live = true;
       return true;
@@ -1891,7 +1922,7 @@
     p.style.cssText = 'position:fixed;left:10px;bottom:10px;z-index:99999;width:308px;background:rgba(12,14,20,.92);color:#e8e6df;border:1px solid #b8860b;border-radius:10px;font:12px/1.5 system-ui,sans-serif;padding:8px 10px;box-shadow:0 4px 18px rgba(0,0,0,.5)';
     p.innerHTML =
       '<div id="scb-head" style="display:flex;justify-content:space-between;align-items:center;cursor:move;user-select:none">' +
-      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.13.25</b>' +
+      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.13.26</b>' +
       '<span id="scb-fold" style="cursor:pointer;padding:0 6px;color:#ffd75e">—</span></div>' +
       '<div id="scb-body">' +
       '<button id="scb-btn" style="width:100%;margin:6px 0;padding:6px;background:#b8860b;color:#111;border:0;border-radius:6px;font-weight:700;cursor:pointer">▶ 开始自动挖矿</button>' +
@@ -1977,6 +2008,16 @@
       return s;
     } catch (e) { return ''; }
   }
+  // v6.13.26 vg 表:服务器接受率。累计 = vg/gathered(全种类采集,自开号累计);本次 = 脚本启动后新增部分的接受率(新增采集 ≥20 才显示,太少没意义)
+  function vgLine() {
+    if (typeof bot.vg !== 'number' || typeof bot.gathered !== 'number' || bot.gathered <= 0) return '—(等服务器回包)';
+    let s = Math.round(bot.vg / bot.gathered * 100) + '%(' + bot.vg + '/' + bot.gathered + ')';
+    if (typeof bot.vg0 === 'number' && typeof bot.gathered0 === 'number') {
+      const dg = bot.gathered - bot.gathered0, dv = bot.vg - bot.vg0;
+      if (dg >= 20) s += ' · 本次 ' + Math.round(dv / dg * 100) + '%(' + dv + '/' + dg + ')';
+    }
+    return s;
+  }
   function renderPanel() {
     if (!bot.statEl || !bot.state) return;
     const st = bot.state, inv = st.inv, base = bot.stats.startInv || inv;
@@ -1989,6 +2030,7 @@
       '\nHP ' + Math.round(st.hero.hp) + (st.maxHp ? '/' + st.maxHp : '') + ' 饱食 ' + Math.round(st.hero.food) +
       ' 位置 ' + Math.round(bot.pos.x) + ',' + Math.round(bot.pos.z) +
       '\n💎钻石 ' + gain('gem') + ' 采完' + (bot.gemMined || 0) + '颗(毛) 🪙金 ' + gain('gold') + ' 🪵木 ' + gain('wood') + ' 🪨石 ' + gain('stone') +
+      '\n📊服务器认采集 ' + vgLine() +
       '\n矿工 ' + workers() + '/20 战士 ' + soldiers() + '/8 外派 ' + moTxt + ' 老家 ' + st.shelter.lv + ' 级 兵营 ' + (st.barracks || 0) + ' 级' +
       (st.shelter.lv > 0 ? '\n城墙 ' + Math.round(st.shelter.hp) + (wallMax ? '/' + wallMax : '') : '') +
       '\n模式 ' + bot.mode + (bot.target ? ' 目标 ' + (bot.target.kind === 'home' ? '家' : (KIND_CN[bot.target.kind] || bot.target.kind)) : '') +
@@ -2020,7 +2062,7 @@
         releaseAll();
         try { localStorage.setItem('scb_auto', '1'); } catch (e) {}
         if (elBtn) elBtn.textContent = '⏹ 停止';
-        log('Bot v6.13.25 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
+        log('Bot v6.13.26 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
         bot.tickTimer = setInterval(tick, 100);
         decide();
       }

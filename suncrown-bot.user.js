@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Suncrown 自动挖矿 Bot
 // @namespace    suncrown-bot
-// @version      6.13.23
+// @version      6.13.24
 // @description  烈日王城自动采集:实时游戏状态直读(无存档滞后)+A*级城门绕行+自动招矿工/弩手/派矿工/修墙/升级+后台保活
 // @match        https://suncrown.tapegame.org/*
 // @run-at       document-start
@@ -11,6 +11,7 @@
 // ==/UserScript==
 /*
  * v6.13.5:用户拍板再强打一次峡谷据点(换记账键重新武装,只强打一次)。配合 v6.13.3 抢早出发+v6.13.4 天黑后 10 秒撤退,上次差 3 只,这次应能拿下并记下实测杀速。
+ * v6.13.24:大怪抢怪四处(用户 2026-12-14 令:改了攻击力不用过滤、所有怪直接上找最高级的打;跳过进场前存档直接调 bossStart;记下进场失败的真实原因)。①狙击判定:血量上限取消(原血>10 万不进),等级优先、同级按预计击杀耗时最短。②进场直调 bossStart:tryEnterBoss/tryEnterWorldBoss 改调 w.net.bossStart 再调 game.startArena,跳过游戏原入口的 flush 存档(省约半秒到 1 秒);直调不可用时回退原入口。③进场被拒记原因:直调失败时日志写服务器返回的状态码/错误码(如 404/not_found=怪已死)。④进场快照撤退已删:原 v6.11 快照血量>10 万 5 秒内撤退,10 倍伤害下高血怪也能打、且直调拿到的已是服务器新鲜血量,撤退会浪费一次进场;打不死就打满到时结束。注意:服务器可能拿存档阵容算伤害上限,改完看 cut 有没有变多。
  * v6.13.23:两处(用户 2026-12-14 令:不打 5 级以下大怪;攻击力可以输入数值调整倍数)。①狙击判定加等级过滤:Lv<5 直接跳过(原“低级抢进”分支删掉),只打 Lv5+;cut 补刀也加同级过滤;世界首领走单独通道(lv:0 直进)不受影响。②伤害倍数可输入:开关改名 atk、倍数存 cfg.atkMul(默认 10),面板「💥伤害」按钮旁加数字输入框,回车或失焦生效(<1 或非数字恢复原值);强制逻辑按当前倍数算,日志写实际倍数。
  * v6.13.22:伤害 10x(用户 2026-12-14 令:仅主角的话搞个 10 倍)。3x 改 10x,开关改名 atk10、标签「💥伤害×10」,其余同 v6.13.21(按武器序号记底值、伤害与采集都 ×10、关时还原、只改主角武器)。
  * v6.13.21:伤害 3x(用户 2026-12-14 令:攻击力太低,搞 3 倍)。源码核实:主角伤害 = weapon.dmg×(1+0.15×狮心层数)×(狂怒/力量倍率),采集每下 = weapon.gather+磁石层数;武器是静态表引用 weapons[hero.w],改 weapon.dmg/gather 即改表。新开关「💥伤害×3」默认开:每 tick 按武器序号记底值(换武器重读),伤害与采集都 ×3,关时还原。只改主角武器,小弟伤害不变;服务器只校验收获账本、不模拟战斗,伤害改动只表现为打得快(实测看大怪 dealt/sec)。
@@ -131,7 +132,7 @@
  */
 (function () {
   'use strict';
-  const VER = '6.13.23';
+  const VER = '6.13.24';
 
   // ---------- 1. document-start:捕获游戏内部实例(必须赶在游戏初始化前) ----------
   const REFS = (window.__SCB_REFS__ = window.__SCB_REFS__ || { game: null, hud: null, world: null, market: null });
@@ -889,7 +890,7 @@
       prev.hp = b.hp; prev.ts = now;
     }
   }
-  // 狙击判定:输入当前大怪列表,返回 {b, why, killSec} 或 null。1-10 级全打(用户定:蚊子腿也是肉);血≤10 万见怪就进(按预计击杀耗时最短优先,低级先打),血>10 万不进(v6.11.8:高血怪延迟进场会被高级玩家先秒掉,故不等残血/停手)
+  // 狙击判定:输入当前大怪列表,返回 {b, why, killSec} 或 null。v6.13.24:用户令,所有怪直接上、找最高级的打(等级优先,同级按预计击杀耗时最短);血量上限取消(原血>10 万不进,10 倍伤害下高血怪也能打)。Lv<5 已在循环顶部跳过(v6.13.23)
   function snipeEval(bosses) {
     const rt = bot.bossRt, now = Date.now(), dps = rt.dps || 3960;
     let best = null;
@@ -902,11 +903,10 @@
       if (!h || now - h.ts > 3000) continue; // 没新鲜血量读数不进(读数过期可能是死了或已不在)
       const killSec = b.hp / dps, ratio = b.max > 0 ? b.hp / b.max : 1;
       let why = '';
-      if (b.hp >= 12000 && b.hp <= 48000) why = '黄金狙击'; // v6.11.8:高血怪也不等了——延迟进场会被高级玩家先秒掉(用户 2026-12-11 口径);血≤10 万见怪就进
-      else if (b.hp >= 1 && b.hp < 12000) why = '补刀'; // v6.11.8:同上,≤25% 门槛取消(否则 Lv5 在 25-31% 区段无区可进)
-      else if (b.hp > 48000 && b.hp <= 100000) why = '次选'; // v6.11.8:同上,已受伤/停手条件取消;血>10 万(7 级满血以上)仍不进,按现在 DPS 打不死会超时
-      else continue;
-      if (!best || killSec < best.killSec || (killSec === best.killSec && (b.lv || 0) > (best.b.lv || 0))) best = { b, why, killSec };
+      if (b.hp >= 12000 && b.hp <= 48000) why = '黄金狙击';
+      else if (b.hp >= 1 && b.hp < 12000) why = '补刀';
+      else why = '次选'; // v6.13.24:血量上限取消(原血>10 万不进的 else continue 删掉),高血怪也打
+      if (!best || (b.lv || 0) > (best.b.lv || 0) || ((b.lv || 0) === (best.b.lv || 0) && killSec < best.killSec)) best = { b, why, killSec }; // v6.13.24:等级优先(原预计耗时最短优先),同级再按耗时最短
     }
     return best;
   }
@@ -944,7 +944,7 @@
       return orig(e);
     };
   }
-  // 进场开打(普通大怪,狙击):记次数→调游戏入口→2 秒后验有没有真进场(v6.12.3:原 5 秒),没进成拉黑 5 分钟
+  // 进场开打(普通大怪,狙击):记次数→直调 bossStart 开竞技场→2 秒后验有没有真进场(v6.12.3:原 5 秒),没进成拉黑 5 分钟
   async function tryEnterBoss(b, why) {
     const w = worldRef(), rt = bot.bossRt;
     if (!w || rt.fightBusy) return;
@@ -955,12 +955,20 @@
       const prev = rt.tries.get(b.id);
       rt.tries.set(b.id, { n: (prev && Date.now() - prev.t <= 1800000 ? prev.n : 0) + 1, t: Date.now() });
       log('👹 狙击 Lv' + b.lv + ' 大怪(血 ' + Math.ceil(b.hp) + '/' + Math.ceil(b.max) + ',' + (why || '进场') + ',预计 ' + Math.ceil(b.hp / (rt.dps || 3960)) + ' 秒打完),立刻进场!');
-      await withTimeout(w.onBossFight(b), 10000);
+      const g = REFS.game;
+      if (w.net && typeof w.net.bossStart === 'function' && g && typeof g.startArena === 'function') {
+        // v6.13.24 直调 bossStart(用户令:跳过进场前存档,省约半秒到 1 秒)。游戏原入口 onBossFight 先 flush 存档再调 bossStart,失败还吞进飘窗;直调省 flush 时间、且拿到服务器拒单原因。服务器可能拿存档阵容算伤害上限,改完看 cut 有没有变多
+        const t = await withTimeout(w.net.bossStart(b.id), 10000);
+        const ok = g.startArena({ fightId: t.fight.id, bossId: t.boss.id, lv: t.boss.lv, hp: t.boss.hp, max: t.boss.max, atk: t.boss.atk, sec: t.fight.sec, world: !!t.boss.world });
+        if (!ok) throw new Error('arena-not-started');
+      } else {
+        await withTimeout(w.onBossFight(b), 10000); // 直调不可用时回退游戏原入口(失败原因只进飘窗,日志记不到)
+      }
       rt.lastFightAt = Date.now();
       await sleep(2000); // v6.12.3:进场验证 5 秒→2 秒(竞技场 1 秒内就开,2 秒没开就是没进成);早放 fightBusy,下一只抢得更快
       const g2 = REFS.game;
       if (!g2 || !g2.arena) { rt.failIds.set(b.id, Date.now()); rt.currentBossId = null; log('大怪没进成场(可能被抢/夜里/次数问题),这只先跳过'); }
-    } catch (e) { rt.failIds.set(b.id, Date.now()); rt.currentBossId = null; }
+    } catch (e) { rt.failIds.set(b.id, Date.now()); rt.currentBossId = null; log('大怪进场被拒 Lv' + (b.lv || '?') + ':' + (e && e.status ? e.status + '/' : '') + (e && (e.message || e))); }
     rt.fightBusy = false;
   }
   // 狙击触发(v6.11,每 tick):先处理 cut 补刀,再对当前名单跑狙击判定;不再见新怪就进
@@ -1039,12 +1047,20 @@
     rt.currentBossId = 'world'; rt.currentBossLv = 0; rt.fightStartAt = Date.now(); rt.retreated = false;
     try {
       log('🐉 世界首领存活(血 ' + Math.ceil(wb.hp) + '/' + Math.ceil(wb.max) + '),今日还剩 ' + left + ' 次,立刻进场抢极品矿!');
-      await withTimeout(w.onBossFight({ id: 'world', lv: 0, hp: wb.hp, max: wb.max }), 10000);
+      const g = REFS.game;
+      if (w.net && typeof w.net.bossStart === 'function' && g && typeof g.startArena === 'function') {
+        // v6.13.24:同普通大怪,直调 bossStart 跳过进场前存档;世界首领同理(原入口的 hf 时间戳是游戏内提醒用,直调不设,不影响 Bot)
+        const t = await withTimeout(w.net.bossStart('world'), 10000);
+        const ok = g.startArena({ fightId: t.fight.id, bossId: t.boss.id, lv: t.boss.lv, hp: t.boss.hp, max: t.boss.max, atk: t.boss.atk, sec: t.fight.sec, world: !!t.boss.world });
+        if (!ok) throw new Error('arena-not-started');
+      } else {
+        await withTimeout(w.onBossFight({ id: 'world', lv: 0, hp: wb.hp, max: wb.max }), 10000);
+      }
       rt.lastFightAt = Date.now();
       await sleep(2000); // v6.12.3:进场验证 5 秒→2 秒
       const g2 = REFS.game;
       if (!g2 || !g2.arena) { rt.failIds.set('world', Date.now()); rt.currentBossId = null; log('世界首领没进成场,5 分钟后再试'); }
-    } catch (e) { rt.failIds.set('world', Date.now()); rt.currentBossId = null; }
+    } catch (e) { rt.failIds.set('world', Date.now()); rt.currentBossId = null; log('世界首领进场被拒:' + (e && e.status ? e.status + '/' : '') + (e && (e.message || e))); }
     rt.fightBusy = false;
   }
   async function bossScan() {
@@ -1504,13 +1520,7 @@
     const rt = bot.bossRt;
     rt.wasArena = true;
     if (typeof g.arena.dealt === 'number') rt.dealt = Math.max(rt.dealt, g.arena.dealt);
-    // 快照校验(v6.11):进场快照血量>10 万说明读数过期/怪已刷新,打满要 25 秒以上,立刻撤退止损(不浪费一整场;世界首领不撤)
-    if (!g.arena.world && typeof g.arena.hp === 'number' && g.arena.hp > 100000 && (g.arena.t || 0) < 5 && !rt.retreated) {
-      rt.retreated = true;
-      log('🛑 进场快照血量 ' + Math.ceil(g.arena.hp) + ' 已超 10 万(不是狙击目标),立刻撤退止损');
-      try { g.endArena('retreat'); } catch (e) {}
-      return;
-    }
+    // v6.13.24:进场快照撤退已删(用户令:所有怪直接上、找最高级的打)。原 v6.11 逻辑是快照血量>10 万就撤退(按当时 DPS 打满要 25 秒以上);10 倍伤害下高血怪也能打,且直调 bossStart 拿到的已是服务器新鲜血量,撤退会浪费一次进场。打不死就打满到时结束。
     const enemies = (g.enemies || []).filter(e => e && (e.hp == null || e.hp > 0));
     const boss = enemies.find(e => e.arenaBoss) || enemies[0]; // 集火大怪本体:它一倒战斗立刻结束(源码 updateArena)
     if (!boss) { releaseAll(); return; }
@@ -1873,7 +1883,7 @@
     p.style.cssText = 'position:fixed;left:10px;bottom:10px;z-index:99999;width:308px;background:rgba(12,14,20,.92);color:#e8e6df;border:1px solid #b8860b;border-radius:10px;font:12px/1.5 system-ui,sans-serif;padding:8px 10px;box-shadow:0 4px 18px rgba(0,0,0,.5)';
     p.innerHTML =
       '<div id="scb-head" style="display:flex;justify-content:space-between;align-items:center;cursor:move;user-select:none">' +
-      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.13.23</b>' +
+      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.13.24</b>' +
       '<span id="scb-fold" style="cursor:pointer;padding:0 6px;color:#ffd75e">—</span></div>' +
       '<div id="scb-body">' +
       '<button id="scb-btn" style="width:100%;margin:6px 0;padding:6px;background:#b8860b;color:#111;border:0;border-radius:6px;font-weight:700;cursor:pointer">▶ 开始自动挖矿</button>' +
@@ -2002,7 +2012,7 @@
         releaseAll();
         try { localStorage.setItem('scb_auto', '1'); } catch (e) {}
         if (elBtn) elBtn.textContent = '⏹ 停止';
-        log('Bot v6.13.23 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
+        log('Bot v6.13.24 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
         bot.tickTimer = setInterval(tick, 100);
         decide();
       }

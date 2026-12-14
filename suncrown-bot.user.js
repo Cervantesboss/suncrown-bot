@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Suncrown 自动挖矿 Bot
 // @namespace    suncrown-bot
-// @version      6.13.19
+// @version      6.13.20
 // @description  烈日王城自动采集:实时游戏状态直读(无存档滞后)+A*级城门绕行+自动招矿工/弩手/派矿工/修墙/升级+后台保活
 // @match        https://suncrown.tapegame.org/*
 // @run-at       document-start
@@ -11,6 +11,7 @@
 // ==/UserScript==
 /*
  * v6.13.5:用户拍板再强打一次峡谷据点(换记账键重新武装,只强打一次)。配合 v6.13.3 抢早出发+v6.13.4 天黑后 10 秒撤退,上次差 3 只,这次应能拿下并记下实测杀速。
+ * v6.13.20:强制切图间隔 10 秒(用户 2026-12-14 令:测切图是否造成钻回滚)。cycleStep 里切图前卡一道:上次切成后 10 秒内不切,到点再试(天亮待切标志一直挂着,不会丢窗口;采空切图在营地等,先采金/木/石或待命)。切成后记 lastTravelAt,冷却中日志 5 秒节流。用途:对比 2x 走路组(净 9.0/分钟、入账 46.2%、回退 4 次 -15),看回退是否减少、入账率是否上升;若间隔把整轮拉到 200 秒以上(复活时间),服务器账本也可能对上。
  * v6.13.19:毛收益计数(用户 2026-12-14 令:测出上限)。refreshLive 里每次重建 bot.nodes 时对钻石矿做活→死差分:同一章内活钻石矿 id 消失就记 1 颗(主角+矿工都算,切图换章只对基线不计数,复活不扣);计数存 bot.gemMined,面板钻石行显示“采完 N 颗(毛)”。用途:毛收益(采完数)对净收益(钻石涨数),差值就是服务器扣的(含回退警告没抓到的 -1 小扣与 60 秒内节流掉的警告);测上限时关大怪(大怪掉落会污染毛净差)。
  * v6.13.18:删大怪熔断(用户 2026-12-14 令:不要熔断,失败继续就行了)。删 bossFailStreak(连败计数+3 次后暂停狙击 60 秒+熔断强制出门)、两处进场失败的调用、instantBossCheck 与周期扫描里的熔断期门禁、bossRt 的 consecFail/snipePauseUntil 字段与启动重置;进场失败只剩同一只怪 5 分钟不重进的黑名单(failIds),失败了继续扫下一只、主角照常挖矿。
  * v6.13.17 特别版:瞬移挖矿+多图切换(用户 2026-12-14 令:直接出特别版尝试一下)。①瞬移挖矿(新开关「🌀瞬移挖矿」默认开):钻石矿直接瞬移到矿点旁(改主角坐标,走路/城门/寻路全跳过),只对钻石矿、距离>5 格时生效;风险是服务器可能按“不可能移动”纠正库存(回退检测会报,实测看净收益)。②多图切换(新开关「🔀多图轮切」默认开):可去章节全列出来按章序轮切(沙漠→草地→…→海岸,低章矿血薄破得快;一轮约 10 章,回到第一章时矿已复活 200 秒),天亮切图与采空切图都切下一章;关掉回退到最高两章对切。③两开关都在面板上,随时可关,不用降版。
@@ -127,7 +128,7 @@
  */
 (function () {
   'use strict';
-  const VER = '6.13.19';
+  const VER = '6.13.20';
 
   // ---------- 1. document-start:捕获游戏内部实例(必须赶在游戏初始化前) ----------
   const REFS = (window.__SCB_REFS__ = window.__SCB_REFS__ || { game: null, hud: null, world: null, market: null });
@@ -1048,7 +1049,7 @@
     await tryEnterBoss(hit.b, hit.why + ',预计 ' + hit.killSec.toFixed(1) + ' 秒');
   }
   // ---------- 10.6 切图循环(v6.7:切图刷新全图钻石矿;v6.9.1 起只在已解锁的最高两章之间对切;v6.12.0 加规则 1 天亮立刻切、规则 3 天黑前切回最高章;v6.12.1 天亮切图延迟 2 秒) ----------
-  bot.cycleRt = { lastTry: 0, lastBadLog: 0, prevPhase: null, dawnAt: 0, dawnPending: false };
+  bot.cycleRt = { lastTry: 0, lastBadLog: 0, prevPhase: null, dawnAt: 0, dawnPending: false, lastTravelAt: 0, lastCoolLog: 0 };
   function cycleStep() {
     const g = REFS.game, st = bot.state, rt = bot.cycleRt;
     if (!g || !st || g.arena || g.down) return;
@@ -1109,12 +1110,18 @@
     }
     if (target == null || target === g.ch) return;
     if (bot.busy && why !== '天亮切图') return; // v6.13.11:家务进行中只许天亮切图,其他切图等家务干完
+    // v6.13.20 强制切图间隔 10 秒(用户令:测切图是否造成钻回滚)。上次切成后 10 秒内不切,到点再试;天亮待切标志一直挂着,不会丢窗口
+    if (rt.lastTravelAt && now - rt.lastTravelAt < 10000) {
+      if (now - rt.lastCoolLog > 5000) { rt.lastCoolLog = now; log('切图冷却中:距上次切图 ' + Math.round((now - rt.lastTravelAt) / 1000) + ' 秒,再等 ' + Math.ceil((10000 - (now - rt.lastTravelAt)) / 1000) + ' 秒'); }
+      return;
+    }
     rt.lastTry = now;
     const fromCh = g.ch, hud = REFS.hud;
     let ok = false;
     try { ok = !!(hud && typeof hud.onTravel === 'function' && hud.onTravel(target)); } catch (e) {}
     if (ok && REFS.game && REFS.game.ch === target) {
       if (why === '天亮切图') { rt.dawnAt = 0; rt.dawnPending = false; } // 天亮切成了,待切标志清掉
+      rt.lastTravelAt = Date.now(); // v6.13.20:记上次切成时间,供 10 秒切图间隔用
       log('🗺️ 切图:' + nameOf(fromCh) + '→' + nameOf(target) + '(' + why + '),新图 7 个钻石矿已刷新');
       bot.blacklist.clear(); // 节点 id 跨图重号,旧黑名单作废
       bot.target = null; bot.mode = 'idle'; bot.modeT = 0;
@@ -1850,7 +1857,7 @@
     p.style.cssText = 'position:fixed;left:10px;bottom:10px;z-index:99999;width:308px;background:rgba(12,14,20,.92);color:#e8e6df;border:1px solid #b8860b;border-radius:10px;font:12px/1.5 system-ui,sans-serif;padding:8px 10px;box-shadow:0 4px 18px rgba(0,0,0,.5)';
     p.innerHTML =
       '<div id="scb-head" style="display:flex;justify-content:space-between;align-items:center;cursor:move;user-select:none">' +
-      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.13.19</b>' +
+      '<b style="color:#ffd75e">⛏ Suncrown 自动挖矿 v6.13.20</b>' +
       '<span id="scb-fold" style="cursor:pointer;padding:0 6px;color:#ffd75e">—</span></div>' +
       '<div id="scb-body">' +
       '<button id="scb-btn" style="width:100%;margin:6px 0;padding:6px;background:#b8860b;color:#111;border:0;border-radius:6px;font-weight:700;cursor:pointer">▶ 开始自动挖矿</button>' +
@@ -1966,7 +1973,7 @@
         releaseAll();
         try { localStorage.setItem('scb_auto', '1'); } catch (e) {}
         if (elBtn) elBtn.textContent = '⏹ 停止';
-        log('Bot v6.13.19 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
+        log('Bot v6.13.20 启动' + (okLive ? '(实时模式:游戏状态直读)' : '(存档模式:未捕获游戏实例)') + ',资源点 ' + bot.nodes.length + ' 个');
         bot.tickTimer = setInterval(tick, 100);
         decide();
       }

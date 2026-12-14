@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Suncrown 自动挖矿 Bot
 // @namespace    suncrown-bot
-// @version      6.13.27
+// @version      6.13.28
 // @description  烈日王城自动采集:实时游戏状态直读(无存档滞后)+A*级城门绕行+自动招矿工/弩手/派矿工/修墙/升级+后台保活
 // @match        https://suncrown.tapegame.org/*
 // @run-at       document-start
@@ -11,6 +11,7 @@
 // ==/UserScript==
 /*
  * v6.13.5:用户拍板再强打一次峡谷据点(换记账键重新武装,只强打一次)。配合 v6.13.3 抢早出发+v6.13.4 天黑后 10 秒撤退,上次差 3 只,这次应能拿下并记下实测杀速。
+ * v6.13.28:击杀奖励定量(2026-12-14 晚,接 v6.13.27 实测的诊断盲区:hook 没拿 e.got,杀一只到底给几颗钻只能估算)。hookArenaResult 记 e.got(服务器回包的实际奖励,got.gem=钻、got.gold=金;报错时 got={});击杀时日志写"💎 大怪奖励:LvX 钻 +N(金 +M)",没给钻也写 +0 以区分"杀了没给"和"没杀";gone 时写实际拿到的金币数;累计 gotGemTotal/killCount(本次启动累计击杀奖励钻)。
  * v6.13.27:秒杀诊断 + vg 基线修复(用户 2026-12-14 令)。①结算捕获拿服务器认的伤害:hookArenaResult 记 e.dmg(服务器认的),结算日志同时写客户端报的 dealt 和服务器认的,算认的比例——认的/报的 ≈1/倍数 就实锤服务器按存档阵容算伤害上限;没拿到 sec 也记一笔。②rt.dps 上限 20000→500000(10 倍下真实 DPS 约 20–30 万,旧帽让"预计几秒打完"和狙击排序全算错)。③vg 基线修复:只在 vg 和 gathered 都 >0(存档已加载、服务器已回包)后才抓基线,修"本次"显示成累计数。④两处写死版本号改走 VER(就绪日志、启动日志、面板标题),以后改 VER 不会再残留。
  * v6.13.26:vg 表 + fix.inv 日志(用户 2026-12-14 令,回退研究 S2)。①面板新增一行"📊服务器认采集":服务器每次存档回包带 v:{vk,vg}(验证后击杀/采集数),显示累计接受率 vg/gathered 和本次(脚本启动后新增部分,新增采集 ≥20 才显示);vg 是全种类采集验证数(树/石/金/钻全混),不是单算钻石的,看接受率趋势。②包一层游戏存档回包的 onFix(服务器纠正库存的唯一入口):每次 fix.inv 纠正钻石都记一条"🔧服务器纠正库存 fix.inv: 钻 X→Y (±N)",fix.full(整存档重载)也记;原先只看库存涨跌,小额纠正常被其他进账掩盖(静默)。
  * v6.13.25:大怪发现零间隔(用户 2026-12-14 令:找到怪和打之间尽量不要有任何间隔)。分片快扫改四扇区并行拉:原先每轮只拉一个扇区,全图一圈要 4 次请求(约 0.4–0.8 秒);并行后一圈只要一次往返,发现延迟降到一次请求的时间。某扇区失败(限流/超时)只影响该扇区,下轮重拉。注意:请求量涨到约 4 倍,看有没有限流。
@@ -135,7 +136,7 @@
  */
 (function () {
   'use strict';
-  const VER = '6.13.27';
+  const VER = '6.13.28';
 
   // ---------- 1. document-start:捕获游戏内部实例(必须赶在游戏初始化前) ----------
   const REFS = (window.__SCB_REFS__ = window.__SCB_REFS__ || { game: null, hud: null, world: null, market: null });
@@ -864,7 +865,7 @@
   }
 
   // ---------- 10.5 大怪全自动·残血狙击(v6.11:Gemini Neon 方案+源码核实:1-10 级全打,按实测 DPS 定阈值狙击残血,不再见怪就进;世界首领仍立刻进场打满) ----------
-  bot.bossRt = { lastScan: 0, lastFightAt: 0, lastRefresh: 0, lastWbPoll: 0, scanBusy: false, failIds: new Map(), tries: new Map(), wasArena: false, dealt: 0, lastPopupScan: 0, resultSeenAt: 0, sectorIdx: 0, lastBossCount: -1, lastSkipLog: 0, fightBusy: false, sweepBusy: false, lastSweep: 0, wbPollBusy: false, wbInfo: null, lastWbZeroLog: 0, hpHist: new Map(), dps: 3960, cutRetry: null, currentBossId: null, currentBossLv: 0, lastFightDealt: 0, lastResult: null, retreated: false };
+  bot.bossRt = { lastScan: 0, lastFightAt: 0, lastRefresh: 0, lastWbPoll: 0, scanBusy: false, failIds: new Map(), tries: new Map(), wasArena: false, dealt: 0, lastPopupScan: 0, resultSeenAt: 0, sectorIdx: 0, lastBossCount: -1, lastSkipLog: 0, fightBusy: false, sweepBusy: false, lastSweep: 0, wbPollBusy: false, wbInfo: null, lastWbZeroLog: 0, hpHist: new Map(), dps: 3960, cutRetry: null, currentBossId: null, currentBossLv: 0, lastFightDealt: 0, lastResult: null, retreated: false, gotGemTotal: 0, gotKillCount: 0 };
   function worldRef() { const w = REFS.world; return (w && typeof w.onBossFight === 'function') ? w : null; }
   function maybeBossScan() {
     const rt = bot.bossRt, now = Date.now();
@@ -960,7 +961,8 @@
     hud.arenaResult = function (e) {
       try {
         // v6.13.27 秒杀诊断(用户 2026-12-14 令):拿服务器回包的 e.dmg(服务器认的伤害),和客户端报的 dealt 对比算认的比例——认的/报的 ≈1/倍数 就实锤服务器按存档阵容算伤害上限,倍数再高也没用
-        const r = { killed: !!e.killed, gone: !!e.gone, err: !!e.err, reason: e.reason || '', sec: (typeof e.sec === 'number' ? e.sec : null), lv: e.lv, world: !!e.world, at: Date.now(), bossId: rt.currentBossId, dmgCredited: (typeof e.dmg === 'number' ? e.dmg : null), dealt: Math.round(rt.lastFightDealt || 0) };
+        // v6.13.28:记 e.got(服务器回包的实际奖励,got.gem=钻、got.gold=金;报错时 got={});源码:bossEnd 回包 spread 进 arenaResult,结算弹窗按 got 的 inv 键渲染奖励
+        const r = { killed: !!e.killed, gone: !!e.gone, err: !!e.err, reason: e.reason || '', sec: (typeof e.sec === 'number' ? e.sec : null), lv: e.lv, world: !!e.world, at: Date.now(), bossId: rt.currentBossId, dmgCredited: (typeof e.dmg === 'number' ? e.dmg : null), dealt: Math.round(rt.lastFightDealt || 0), gotGem: (e.got && typeof e.got.gem === 'number' ? e.got.gem : null), gotGold: (e.got && typeof e.got.gold === 'number' ? e.got.gold : null) };
         rt.lastResult = r;
         if (r.sec && r.sec > 0 && rt.lastFightDealt > 0) {
           const m = Math.round(rt.lastFightDealt / r.sec);
@@ -984,8 +986,15 @@
           }
         }
         if (!r.world) {
-          if (r.killed) log('👑 大怪击杀成功!(Lv' + (r.lv || '?') + ')');
-          else if (r.gone) log('💨 大怪被别人先打死了(gone),只拿到金币');
+          if (r.killed) {
+            log('👑 大怪击杀成功!(Lv' + (r.lv || '?') + ')');
+            // v6.13.28:奖励定量——没给钻也写 +0,区分"杀了没给"和"没杀";累计本次启动击杀奖励钻
+            if (typeof r.gotGem === 'number' || typeof r.gotGold === 'number') {
+              rt.gotKillCount++; rt.gotGemTotal += (r.gotGem || 0);
+              log('💎 大怪奖励:Lv' + (r.lv || '?') + ' 钻 +' + (r.gotGem || 0) + '(金 +' + (r.gotGold || 0) + '),本次累计击杀奖励钻 +' + rt.gotGemTotal + '(共 ' + rt.gotKillCount + ' 只)');
+            } else log('💎 大怪奖励:Lv' + (r.lv || '?') + ' 未拿到 got(回包没给奖励字段)');
+          }
+          else if (r.gone) log('💨 大怪被别人先打死了(gone),只拿到金币' + (typeof r.gotGold === 'number' ? ' +' + r.gotGold : ''));
         }
       } catch (err) {}
       rt.currentBossId = null;
